@@ -283,18 +283,23 @@ void HELPER(STSW)(CPUPPCState *env, target_ulong addr, uint32_t nb,
     }
 }
 
-static void dcbz_common(CPUPPCState *env, target_ulong addr,
-                        int mmu_idx, int dcbz_size, uintptr_t retaddr)
+/*
+ * Return the new value of reserve_addr.  It is a TCG global, so the helpers,
+ * which are TCG_CALL_NO_WG, must not write to it.
+ */
+static target_ulong dcbz_common(CPUPPCState *env, target_ulong addr,
+                                int mmu_idx, int dcbz_size, uintptr_t retaddr)
 {
     target_ulong mask = ~(target_ulong)(dcbz_size - 1);
+    target_ulong reserve = env->reserve_addr;
     void *haddr;
 
     /* Align address */
     addr &= mask;
 
     /* Check reservation */
-    if (unlikely((env->reserve_addr & mask) == addr))  {
-        env->reserve_addr = (target_ulong)-1ULL;
+    if (unlikely((reserve & mask) == addr))  {
+        reserve = (target_ulong)-1ULL;
     }
 
     /* Try fast path translate */
@@ -310,22 +315,23 @@ static void dcbz_common(CPUPPCState *env, target_ulong addr,
         for (int i = 0; i < dcbz_size; i += 8) {
             cpu_stq_mmu(env, addr + i, 0, oi, retaddr);
         }
-        return;
+        return reserve;
     }
 #endif
 
     set_helper_retaddr(retaddr);
     memset(haddr, 0, dcbz_size);
     clear_helper_retaddr();
+    return reserve;
 }
 
-void HELPER(dcbz)(CPUPPCState *env, target_ulong addr, int mmu_idx)
+target_ulong HELPER(dcbz)(CPUPPCState *env, target_ulong addr, int mmu_idx)
 {
-    dcbz_common(env, addr, mmu_idx, env->dcache_line_size, GETPC());
+    return dcbz_common(env, addr, mmu_idx, env->dcache_line_size, GETPC());
 }
 
 #ifdef TARGET_PPC64
-void HELPER(dcbzl)(CPUPPCState *env, target_ulong addr)
+target_ulong HELPER(dcbzl)(CPUPPCState *env, target_ulong addr)
 {
     int dcbz_size = env->dcache_line_size;
 
@@ -337,7 +343,8 @@ void HELPER(dcbzl)(CPUPPCState *env, target_ulong addr)
         dcbz_size = 32;
     }
 
-    dcbz_common(env, addr, ppc_env_mmu_index(env, false), dcbz_size, GETPC());
+    return dcbz_common(env, addr, ppc_env_mmu_index(env, false), dcbz_size,
+                       GETPC());
 }
 #endif
 
