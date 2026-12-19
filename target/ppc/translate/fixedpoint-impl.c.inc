@@ -848,7 +848,7 @@ static bool trans_SRADI(DisasContext *ctx, arg_SRADI *a)
         tcg_gen_and_tl(cpu_ca, cpu_ca, t0);
         tcg_gen_setcondi_tl(TCG_COND_NE, cpu_ca, cpu_ca, 0);
         if (is_isa300(ctx)) {
-            tcg_gen_mov_tl(cpu_ca32, cpu_ca);
+            tcg_gen_shli_tl(cpu_ca32, cpu_ca, CA32_RAW_BIT);
         }
         tcg_gen_sari_tl(dst, src, sh);
     }
@@ -1942,7 +1942,7 @@ static bool trans_SRAWI(DisasContext *ctx, arg_SRAWI *a)
         tcg_gen_and_tl(cpu_ca, cpu_ca, t0);
         tcg_gen_setcondi_tl(TCG_COND_NE, cpu_ca, cpu_ca, 0);
         if (is_isa300(ctx)) {
-            tcg_gen_mov_tl(cpu_ca32, cpu_ca);
+            tcg_gen_shli_tl(cpu_ca32, cpu_ca, CA32_RAW_BIT);
         }
         tcg_gen_sari_tl(dst, dst, a->rb);
     }

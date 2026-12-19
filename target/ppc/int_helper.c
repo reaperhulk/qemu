@@ -240,6 +240,12 @@ target_ulong HELPER(CMPB)(target_ulong rs, target_ulong rb)
     return ra;
 }
 
+static inline void set_ca_ca32(CPUPPCState *env, bool ca)
+{
+    env->ca = ca;
+    env->ca32 = (target_ulong)ca << CA32_RAW_BIT;
+}
+
 /* shift right arithmetic helper */
 target_ulong HELPER(SRAW)(CPUPPCState *env, target_ulong value,
                          target_ulong shift)
@@ -253,7 +259,7 @@ target_ulong HELPER(SRAW)(CPUPPCState *env, target_ulong value,
             if (likely(ret >= 0 || (value & ((1 << shift) - 1)) == 0)) {
                 env->ca32 = env->ca = 0;
             } else {
-                env->ca32 = env->ca = 1;
+                set_ca_ca32(env, true);
             }
         } else {
             ret = (int32_t)value;
@@ -261,7 +267,7 @@ target_ulong HELPER(SRAW)(CPUPPCState *env, target_ulong value,
         }
     } else {
         ret = (int32_t)value >> 31;
-        env->ca32 = env->ca = (ret != 0);
+        set_ca_ca32(env, ret != 0);
     }
     return (target_long)ret;
 }
@@ -279,7 +285,7 @@ target_ulong HELPER(SRAD)(CPUPPCState *env, target_ulong value,
             if (likely(ret >= 0 || (value & ((1ULL << shift) - 1)) == 0)) {
                 env->ca32 = env->ca = 0;
             } else {
-                env->ca32 = env->ca = 1;
+                set_ca_ca32(env, true);
             }
         } else {
             ret = (int64_t)value;
@@ -287,7 +293,7 @@ target_ulong HELPER(SRAD)(CPUPPCState *env, target_ulong value,
         }
     } else {
         ret = (int64_t)value >> 63;
-        env->ca32 = env->ca = (ret != 0);
+        set_ca_ca32(env, ret != 0);
     }
     return ret;
 }

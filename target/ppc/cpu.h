@@ -1294,6 +1294,10 @@ struct CPUArchState {
     target_ulong ov;
     target_ulong ca;
     target_ulong ov32;
+    /*
+     * Only bit CA32_RAW_BIT is CA32, and the other bits can hold anything:
+     * this way an add need not extract the bit that almost nothing reads.
+     */
     target_ulong ca32;
 
     target_ulong reserve_addr;   /* Reservation address */
@@ -1787,6 +1791,12 @@ void ppc_compat_add_property(Object *obj, const char *name,
 #define XER_CA  29
 #define XER_OV32  19
 #define XER_CA32  18
+/* Where env->ca32 holds CA32.  Only ISA 3.00 CPUs, all 64-bit, have CA32. */
+#ifdef TARGET_PPC64
+#define CA32_RAW_BIT  32
+#else
+#define CA32_RAW_BIT  0
+#endif
 #define XER_CMP  8
 #define XER_BC   0
 #define xer_so  (env->so)

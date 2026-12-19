@@ -577,7 +577,8 @@ static void gen_get_xer(DisasContext *ctx, TCGv dst)
     if (is_isa300(ctx)) {
         tcg_gen_shli_tl(t0, cpu_ov32, XER_OV32);
         tcg_gen_or_tl(dst, dst, t0);
-        tcg_gen_shli_tl(t0, cpu_ca32, XER_CA32);
+        tcg_gen_extract_tl(t0, cpu_ca32, CA32_RAW_BIT, 1);
+        tcg_gen_shli_tl(t0, t0, XER_CA32);
         tcg_gen_or_tl(dst, dst, t0);
     }
 }
@@ -599,6 +600,7 @@ static void gen_set_xer(DisasContext *ctx, TCGv src)
                       (1u << XER_CA) | (1u << XER_CA32)));
     tcg_gen_extract_tl(cpu_ov32, src, XER_OV32, 1);
     tcg_gen_extract_tl(cpu_ca32, src, XER_CA32, 1);
+    tcg_gen_shli_tl(cpu_ca32, cpu_ca32, CA32_RAW_BIT);
     tcg_gen_extract_tl(cpu_so, src, XER_SO, 1);
     tcg_gen_extract_tl(cpu_ov, src, XER_OV, 1);
     tcg_gen_extract_tl(cpu_ca, src, XER_CA, 1);
@@ -1726,8 +1728,8 @@ static inline void gen_op_arith_compute_ca32(DisasContext *ctx,
     } else {
         tcg_gen_xor_tl(t0, arg0, arg1);
     }
-    tcg_gen_xor_tl(t0, t0, res);
-    tcg_gen_extract_tl(ca32, t0, 32, 1);
+    /* The carry into bit 32, at CA32_RAW_BIT; the other bits are ignored. */
+    tcg_gen_xor_tl(ca32, t0, res);
 }
 
 /* Common add function */
@@ -1758,7 +1760,7 @@ static inline void gen_op_arith_add(DisasContext *ctx, TCGv ret, TCGv arg1,
             tcg_gen_xor_tl(ca, t0, t1);        /* bits changed w/ carry */
             tcg_gen_extract_tl(ca, ca, 32, 1);
             if (is_isa300(ctx)) {
-                tcg_gen_mov_tl(ca32, ca);
+                tcg_gen_shli_tl(ca32, ca, CA32_RAW_BIT);
             }
         } else {
             if (add_ca) {
@@ -1960,7 +1962,7 @@ static inline void gen_op_arith_subf(DisasContext *ctx, TCGv ret, TCGv arg1,
             tcg_gen_xor_tl(cpu_ca, t0, t1);         /* bits changes w/ carry */
             tcg_gen_extract_tl(cpu_ca, cpu_ca, 32, 1);
             if (is_isa300(ctx)) {
-                tcg_gen_mov_tl(cpu_ca32, cpu_ca);
+                tcg_gen_shli_tl(cpu_ca32, cpu_ca, CA32_RAW_BIT);
             }
         } else if (add_ca) {
             TCGv inv1 = tcg_temp_new();
@@ -2725,6 +2727,7 @@ static void gen_mcrxrx(DisasContext *ctx)
 {
     TCGv t0 = tcg_temp_new();
     TCGv t1 = tcg_temp_new();
+    TCGv t2 = tcg_temp_new();
     TCGv_i32 dst = cpu_crf[crfD(ctx->opcode)];
 
     /* copy OV and OV32 */
@@ -2733,7 +2736,8 @@ static void gen_mcrxrx(DisasContext *ctx)
     tcg_gen_shli_tl(t0, t0, 2);
     /* copy CA and CA32 */
     tcg_gen_shli_tl(t1, cpu_ca, 1);
-    tcg_gen_or_tl(t1, t1, cpu_ca32);
+    tcg_gen_extract_tl(t2, cpu_ca32, CA32_RAW_BIT, 1);
+    tcg_gen_or_tl(t1, t1, t2);
     tcg_gen_or_tl(t0, t0, t1);
     tcg_gen_trunc_tl_i32(dst, t0);
 }
