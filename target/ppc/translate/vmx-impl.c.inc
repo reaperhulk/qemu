@@ -2653,9 +2653,10 @@ GEN_VXFORM_DUAL(vncipher, PPC_NONE, PPC2_ISA207,
                 vncipherlast, PPC_NONE, PPC2_ISA207)
 
 /*
- * vshasigma[wd] with all bits of SIX equal (every element computes the
- * same function) is expanded inline; C selects the function:
- * bit 1 is ST, bit 0 is the common value of the SIX bits.
+ * vshasigmaw/vshasigmad: each element computes one of four sigma
+ * functions, chosen by ST and that element's bit of SIX.  The tables
+ * give each function's rotate amounts, and its third term's rotate
+ * (ST = 1) or shift (ST = 0) amount, indexed by ST * 2 + bit.
  */
 static const int vshasigmaw_rot[4][3] = {
     { 7, 18, 3 }, { 17, 19, 10 }, { 2, 13, 22 }, { 6, 11, 25 },
@@ -2664,54 +2665,89 @@ static const int vshasigmad_rot[4][3] = {
     { 1, 8, 7 }, { 19, 61, 6 }, { 28, 34, 39 }, { 14, 18, 41 },
 };
 
-static void gen_vshasigmaw_i32(TCGv_i32 d, TCGv_i32 a, int32_t c)
+static void gen_vshasigmaw_i32(TCGv_i32 d, TCGv_i32 a, int32_t f)
 {
-    const int *r = vshasigmaw_rot[c];
+    const int *r = vshasigmaw_rot[f];
     TCGv_i32 t = tcg_temp_new_i32();
+    TCGv_i32 u = tcg_temp_new_i32();
 
+    /* D may be A. */
     tcg_gen_rotri_i32(t, a, r[0]);
-    tcg_gen_rotri_i32(d, a, r[1]);
-    tcg_gen_xor_i32(t, t, d);
-    if (c & 2) {
-        tcg_gen_rotri_i32(d, a, r[2]);
+    tcg_gen_rotri_i32(u, a, r[1]);
+    tcg_gen_xor_i32(t, t, u);
+    if (f & 2) {
+        tcg_gen_rotri_i32(u, a, r[2]);
     } else {
-        tcg_gen_shri_i32(d, a, r[2]);
+        tcg_gen_shri_i32(u, a, r[2]);
     }
-    tcg_gen_xor_i32(d, t, d);
+    tcg_gen_xor_i32(d, t, u);
 }
 
-static void gen_vshasigmad_i64(TCGv_i64 d, TCGv_i64 a, int64_t c)
+static void gen_vshasigmad_i64(TCGv_i64 d, TCGv_i64 a, int64_t f)
 {
-    const int *r = vshasigmad_rot[c];
+    const int *r = vshasigmad_rot[f];
     TCGv_i64 t = tcg_temp_new_i64();
+    TCGv_i64 u = tcg_temp_new_i64();
 
+    /* D may be A. */
     tcg_gen_rotri_i64(t, a, r[0]);
-    tcg_gen_rotri_i64(d, a, r[1]);
-    tcg_gen_xor_i64(t, t, d);
-    if (c & 2) {
-        tcg_gen_rotri_i64(d, a, r[2]);
+    tcg_gen_rotri_i64(u, a, r[1]);
+    tcg_gen_xor_i64(t, t, u);
+    if (f & 2) {
+        tcg_gen_rotri_i64(u, a, r[2]);
     } else {
-        tcg_gen_shri_i64(d, a, r[2]);
+        tcg_gen_shri_i64(u, a, r[2]);
     }
-    tcg_gen_xor_i64(d, t, d);
+    tcg_gen_xor_i64(d, t, u);
 }
 
 static void gen_vshasigma_vec(unsigned vece, TCGv_vec d, TCGv_vec a,
-                              int64_t c)
+                              int64_t f)
 {
-    const int *r = vece == MO_32 ? vshasigmaw_rot[c] : vshasigmad_rot[c];
+    const int *r = vece == MO_32 ? vshasigmaw_rot[f] : vshasigmad_rot[f];
     int bits = 8 << vece;
     TCGv_vec t = tcg_temp_new_vec_matching(d);
+    TCGv_vec u = tcg_temp_new_vec_matching(d);
 
+    /* D may be A. */
     tcg_gen_rotli_vec(vece, t, a, bits - r[0]);
-    tcg_gen_rotli_vec(vece, d, a, bits - r[1]);
-    tcg_gen_xor_vec(vece, t, t, d);
-    if (c & 2) {
-        tcg_gen_rotli_vec(vece, d, a, bits - r[2]);
+    tcg_gen_rotli_vec(vece, u, a, bits - r[1]);
+    tcg_gen_xor_vec(vece, t, t, u);
+    if (f & 2) {
+        tcg_gen_rotli_vec(vece, u, a, bits - r[2]);
     } else {
-        tcg_gen_shri_vec(vece, d, a, r[2]);
+        tcg_gen_shri_vec(vece, u, a, r[2]);
     }
-    tcg_gen_xor_vec(vece, d, t, d);
+    tcg_gen_xor_vec(vece, d, t, u);
+}
+
+/*
+ * vshasigmaw where both doublewords choose the same pair of functions:
+ * C is ST * 4 + (bit of the even element) * 2 + (bit of the odd one).
+ * The even element is the high word of each doubleword.
+ */
+static void gen_vshasigmaw_pair_i64(TCGv_i64 d, TCGv_i64 a, int64_t c)
+{
+    int st2 = (c >> 1) & 2;
+    TCGv_i32 hi = tcg_temp_new_i32();
+    TCGv_i32 lo = tcg_temp_new_i32();
+
+    tcg_gen_extr_i64_i32(lo, hi, a);
+    gen_vshasigmaw_i32(hi, hi, st2 | ((c >> 1) & 1));
+    gen_vshasigmaw_i32(lo, lo, st2 | (c & 1));
+    tcg_gen_concat_i32_i64(d, lo, hi);
+}
+
+static void gen_vshasigmaw_pair_vec(unsigned vece, TCGv_vec d, TCGv_vec a,
+                                    int64_t c)
+{
+    int st2 = (c >> 1) & 2;
+    TCGv_vec t = tcg_temp_new_vec_matching(d);
+    TCGv_vec m = tcg_constant_vec_matching(d, MO_64, 0xffffffffull);
+
+    gen_vshasigma_vec(MO_32, t, a, st2 | ((c >> 1) & 1));
+    gen_vshasigma_vec(MO_32, d, a, st2 | (c & 1));
+    tcg_gen_bitsel_vec(MO_64, d, m, d, t);
 }
 
 static void gen_vshasigma(DisasContext *ctx, unsigned vece)
@@ -2733,31 +2769,60 @@ static void gen_vshasigma(DisasContext *ctx, unsigned vece)
             .vece = MO_64
         },
     };
+    static const GVecGen2i pair_op = {
+        .fni8 = gen_vshasigmaw_pair_i64,
+        .fniv = gen_vshasigmaw_pair_vec,
+        .opt_opc = vecop_list,
+        .vece = MO_64
+    };
     int st_six = rB(ctx->opcode);
-    int st = (st_six & 0x10) != 0;
+    int st2 = st_six & 0x10 ? 2 : 0;
     int six = st_six & 0xf;
-    /* vshasigmad uses only SIX bits 0 and 2. */
-    int six_mask = vece == MO_32 ? 0xf : 0xa;
+    int rd = rD(ctx->opcode), ra = rA(ctx->opcode);
 
     if (unlikely(!ctx->altivec_enabled)) {
         gen_exception(ctx, POWERPC_EXCP_VPU);
         return;
     }
 
-    if ((six & six_mask) == 0 || (six & six_mask) == six_mask) {
-        tcg_gen_gvec_2i(avr_full_offset(rD(ctx->opcode)),
-                        avr_full_offset(rA(ctx->opcode)), 16, 16,
-                        st * 2 + ((six & six_mask) != 0),
-                        &ops[vece - MO_32]);
-    } else {
-        TCGv_ptr ra = gen_avr_ptr(rA(ctx->opcode));
-        TCGv_ptr rd = gen_avr_ptr(rD(ctx->opcode));
-        TCGv_i32 c = tcg_constant_i32(st_six);
-
-        if (vece == MO_32) {
-            gen_helper_vshasigmaw(rd, ra, c);
+    if (vece == MO_32) {
+        if (six == 0 || six == 0xf) {
+            /* Every element computes the same function. */
+            tcg_gen_gvec_2i(avr_full_offset(rd), avr_full_offset(ra), 16, 16,
+                            st2 | (six & 1), &ops[0]);
+        } else if ((six >> 2) == (six & 3)) {
+            /* Both doublewords compute the same two functions. */
+            tcg_gen_gvec_2i(avr_full_offset(rd), avr_full_offset(ra), 16, 16,
+                            st2 * 2 | (six & 3), &pair_op);
         } else {
-            gen_helper_vshasigmad(rd, ra, c);
+            TCGv_i64 hi = tcg_temp_new_i64();
+            TCGv_i64 lo = tcg_temp_new_i64();
+
+            get_avr64(hi, ra, true);
+            get_avr64(lo, ra, false);
+            gen_vshasigmaw_pair_i64(hi, hi, st2 * 2 | (six >> 2));
+            gen_vshasigmaw_pair_i64(lo, lo, st2 * 2 | (six & 3));
+            set_avr64(rd, hi, true);
+            set_avr64(rd, lo, false);
+        }
+    } else {
+        /* Only SIX bits 0 and 2 are used, for elements 0 and 1. */
+        int f0 = st2 | ((six >> 3) & 1);
+        int f1 = st2 | ((six >> 1) & 1);
+
+        if (f0 == f1) {
+            tcg_gen_gvec_2i(avr_full_offset(rd), avr_full_offset(ra), 16, 16,
+                            f0, &ops[1]);
+        } else {
+            TCGv_i64 hi = tcg_temp_new_i64();
+            TCGv_i64 lo = tcg_temp_new_i64();
+
+            get_avr64(hi, ra, true);
+            get_avr64(lo, ra, false);
+            gen_vshasigmad_i64(hi, hi, f0);
+            gen_vshasigmad_i64(lo, lo, f1);
+            set_avr64(rd, hi, true);
+            set_avr64(rd, lo, false);
         }
     }
 }
