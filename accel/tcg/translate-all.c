@@ -130,6 +130,7 @@ static int encode_search(TranslationBlock *tb, uint8_t *block)
         }
     }
 
+#ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
     if (tcg_lazy_globals) {
         GByteArray *a = tcg_ctx->lazy_data;
 
@@ -140,12 +141,14 @@ static int encode_search(TranslationBlock *tb, uint8_t *block)
         memcpy(p, a->data, a->len);
         p += a->len;
     }
+#endif
 
     return p - block;
 }
 
+#ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
 void cpu_restore_lazy_globals(CPUState *cpu, uintptr_t host_pc,
-                              const uint64_t *host_regs)
+                              const TCGFaultRegs *host_regs)
 {
     TranslationBlock *tb;
     const uint8_t *p;
@@ -169,6 +172,7 @@ void cpu_restore_lazy_globals(CPUState *cpu, uintptr_t host_pc,
     tcg_restore_lazy_globals(p, n, host_pc - (uintptr_t)tb->tc.ptr,
                              cpu_env(cpu), host_regs);
 }
+#endif
 
 static int cpu_unwind_data_from_tb(TranslationBlock *tb, uintptr_t host_pc,
                                    uint64_t *data)

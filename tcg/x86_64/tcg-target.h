@@ -82,4 +82,17 @@ typedef enum {
 
 #define TCG_REG_ZERO  TCG_REG_NONE
 
+/*
+ * In user mode a guest load or store without an alignment check is inline
+ * code.  A backend that defines TCG_TARGET_HAS_INLINE_QEMU_LDST must provide
+ * - TCG_TARGET_NB_FAULT_REGS: host registers 0 to N-1 may hold globals that
+ *   are not in env when such an access faults; others are stored before it,
+ * - host_signal_fault_regs() in linux-user's host-signal.h, to read them,
+ * - in tcg-target.c.inc, tcg_target_qemu_ldst_may_call(),
+ *   tcg_target_qemu_ldst_ofs_ok() and
+ *   tcg_target_qemu_ldst_fault_keeps_regs().
+ */
+#define TCG_TARGET_HAS_INLINE_QEMU_LDST
+#define TCG_TARGET_NB_FAULT_REGS  16    /* RAX to R15 */
+
 #endif

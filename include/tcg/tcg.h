@@ -357,8 +357,12 @@ static inline TCGRegSet output_pref(const TCGOp *op, unsigned i)
     return i < ARRAY_SIZE(op->output_pref) ? op->output_pref[i] : 0;
 }
 
-/* Host registers that may hold a global at a lazy guest access.  */
-#define TCG_LAZY_NB_REGS  16
+#ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
+/* The host registers at a fault that may hold globals, by TCGReg. */
+typedef struct TCGFaultRegs {
+    tcg_target_ulong reg[TCG_TARGET_NB_FAULT_REGS];
+} TCGFaultRegs;
+#endif
 
 struct TCGContext {
     uintptr_t pool_cur, pool_end;
@@ -463,12 +467,14 @@ struct TCGContext {
     /* Constant to add to the address of the qemu_ld/st being emitted. */
     int32_t qemu_ldst_ofs;
 
+#ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
     /* Where globals are at each lazy guest access; see tcg_lazy_globals. */
     GByteArray *lazy_data;
     uint32_t lazy_count;
     uint32_t lazy_end;
     bool lazy_const;     /* a global may be TEMP_VAL_CONST */
-    uint16_t lazy_regs[TCG_LAZY_NB_REGS];
+    uint32_t lazy_regs[TCG_TARGET_NB_FAULT_REGS];
+#endif
 
     /* Exit to translator on overflow. */
     sigjmp_buf jmp_trans;
@@ -493,10 +499,13 @@ bool in_code_gen_buffer(const void *p);
  * anything looks at env.  Set before the first translation by a signal
  * handler that does.
  */
+#ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
 extern bool tcg_lazy_globals;
 void tcg_restore_lazy_globals(const uint8_t *p, uint32_t n, uint32_t off,
-                              void *env,
-                              const uint64_t host_regs[TCG_LAZY_NB_REGS]);
+                              void *env, const TCGFaultRegs *host);
+#else
+#define tcg_lazy_globals  false
+#endif
 
 #ifdef CONFIG_DEBUG_TCG
 const void *tcg_splitwx_to_rx(void *rw);

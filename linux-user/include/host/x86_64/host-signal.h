@@ -10,6 +10,8 @@
 #ifndef X86_64_HOST_SIGNAL_H
 #define X86_64_HOST_SIGNAL_H
 
+#include "tcg/tcg.h"
+
 /* The third argument to a SA_SIGINFO handler is ucontext_t. */
 typedef ucontext_t host_sigcontext;
 
@@ -28,19 +30,22 @@ static inline void *host_signal_mask(host_sigcontext *uc)
     return &uc->uc_sigmask;
 }
 
-/* Integer registers in TCGReg order, for cpu_restore_lazy_globals(). */
-#define HOST_SIGNAL_HAS_TCG_REGS
-static inline void host_signal_tcg_regs(host_sigcontext *uc, uint64_t regs[16])
+#ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
+/* The integer registers in TCGReg order, for cpu_restore_lazy_globals(). */
+static inline void host_signal_fault_regs(host_sigcontext *uc,
+                                          TCGFaultRegs *regs)
 {
-    static const uint8_t map[16] = {
+    static const uint8_t map[] = {
         REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
         REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15,
     };
 
-    for (int i = 0; i < 16; i++) {
-        regs[i] = uc->uc_mcontext.gregs[map[i]];
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(map) != ARRAY_SIZE(regs->reg));
+    for (int i = 0; i < ARRAY_SIZE(map); i++) {
+        regs->reg[i] = uc->uc_mcontext.gregs[map[i]];
     }
 }
+#endif
 
 static inline bool host_signal_write(siginfo_t *info, host_sigcontext *uc)
 {
