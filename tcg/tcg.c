@@ -5001,6 +5001,147 @@ liveness_pass_1(TCGContext *s)
 }
 
 /*
+ * Guests compute the two halves of a product with two insns, in multi-word
+ * multiplication often with several others in between.  Let the first one
+ * compute both halves, and keep the second half in a temp until the other.
+ * Do so at any distance: a whole row of products may be in between, and even
+ * a store and a load of the temp are better than another multiplication.
+ * This needs the results of liveness_pass_1, which must run again if it
+ * returns true, and comes before reuse_carry_pass, as that knows mulu2.
+ */
+static bool mul_pair_pass(TCGContext *s)
+{
+    enum { NB_PRODUCTS = 16, NB_TEMPS = 32 };
+    struct {
+        TCGOp *op;              /* NULL if the entry is free */
+        TCGTemp *a, *b;
+        bool high;
+        int pos;
+    } prod[NB_PRODUCTS];
+    struct {
+        TCGTemp *ts;
+        int end;
+    } pool[NB_TEMPS];
+    const TCGType type = TCG_TYPE_I64;
+    /* Entries in use, which are often none: most code does not multiply. */
+    int nb_prod = 0, nb_pool = 0;
+    unsigned next = 0;
+    int pos = 0;
+    bool changes = false;
+    TCGOp *op;
+
+    if (TCG_TARGET_REG_BITS != 64 ||
+        !tcg_op_supported(INDEX_op_mulu2, type, 0)) {
+        return false;
+    }
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+        TCGTemp *a, *b;
+        bool high = true;
+        int i, t;
+
+        if (op->opc == INDEX_op_insn_start) {
+            continue;
+        }
+        pos++;
+        if (op->opc == INDEX_op_call || (def->flags & TCG_OPF_BB_END)) {
+            /* Calls may write to globals; temps do not outlive a block. */
+            nb_prod = next = 0;
+            continue;
+        }
+
+        switch (op->opc) {
+        case INDEX_op_mul:
+            high = false;
+            break;
+        case INDEX_op_muluh:
+            break;
+        case INDEX_op_mulu2:
+            if (op->life & (DEAD_ARG << 0)) {
+                break;
+            }
+            /* fall through */
+        default:
+            goto written;
+        }
+        if (TCGOP_TYPE(op) != type) {
+            goto written;
+        }
+        a = arg_temp(op->args[def->nb_oargs]);
+        b = arg_temp(op->args[def->nb_oargs + 1]);
+
+        for (i = 0; i < nb_prod; i++) {
+            if (prod[i].op && prod[i].high != high &&
+                ((prod[i].a == a && prod[i].b == b) ||
+                 (prod[i].a == b && prod[i].b == a))) {
+                break;
+            }
+        }
+        t = NB_TEMPS;
+        if (i < nb_prod) {
+            /* A temp that is not in use since the first insn. */
+            for (t = 0; t < nb_pool; t++) {
+                if (pool[t].end <= prod[i].pos) {
+                    break;
+                }
+            }
+        }
+        if (t < NB_TEMPS) {
+            TCGOp *first = prod[i].op;
+            TCGArg out = first->args[first->opc == INDEX_op_mulu2];
+            TCGArg res = op->args[op->opc == INDEX_op_mulu2];
+            TCGArg tmp;
+
+            if (t == nb_pool) {
+                pool[nb_pool++].ts = tcg_temp_new_internal(type, TEMP_EBB);
+            }
+            pool[t].end = pos;
+            tmp = temp_arg(pool[t].ts);
+
+            first->opc = INDEX_op_mulu2;
+            first->args[high] = tmp;
+            first->args[!high] = out;
+            first->args[2] = temp_arg(prod[i].a);
+            first->args[3] = temp_arg(prod[i].b);
+            first->life = 0;
+            TCGOP_FLAGS(first) = 0;
+
+            op->opc = INDEX_op_mov;
+            op->args[0] = res;
+            op->args[1] = tmp;
+            op->life = 0;
+            TCGOP_FLAGS(op) = 0;
+            def = &tcg_op_defs[INDEX_op_mov];
+            prod[i].op = NULL;
+            changes = true;
+        } else {
+            i = next++ % NB_PRODUCTS;
+            nb_prod = MAX(nb_prod, i + 1);
+            prod[i].op = op;
+            prod[i].a = a;
+            prod[i].b = b;
+            prod[i].high = high;
+            prod[i].pos = pos;
+        }
+
+ written:
+        if (!nb_prod) {
+            continue;
+        }
+        for (int o = 0; o < def->nb_oargs; o++) {
+            TCGTemp *ts = arg_temp(op->args[o]);
+
+            for (i = 0; i < nb_prod; i++) {
+                if (prod[i].a == ts || prod[i].b == ts) {
+                    prod[i].op = NULL;
+                }
+            }
+        }
+    }
+    return changes;
+}
+
+/*
  * A guest carry flag is made by "addci ca, 0, 0" and turned back into a
  * carry by "addco unused, ca, -1".  If nothing in between changes the host
  * carry, that still has the value of @ca, and the addco can go.
@@ -8268,7 +8409,8 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     reachable_code_pass(s);
     liveness_pass_0(s);
     liveness_pass_1(s);
-    ca_changes = xor_at_fault_pass(s);
+    ca_changes = mul_pair_pass(s);
+    ca_changes |= xor_at_fault_pass(s);
     ca_changes |= reuse_carry_pass(s);
     ca_changes |= carry_at_fault_pass(s);
     if (ca_changes) {
