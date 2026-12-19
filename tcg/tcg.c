@@ -5092,6 +5092,11 @@ liveness_pass_1(TCGContext *s)
             if (opc == INDEX_op_addci) {
                 /* With reuse_carry_pass, a later op may want the same carry. */
                 TCGOP_FLAGS(op) = s->carry_live ? TCGOP_ADDCI_KEEPS_CARRY : 0;
+                tcg_debug_assert(!s->carry_live ||
+                                 (arg_temp(op->args[1])->kind == TEMP_CONST &&
+                                  arg_temp(op->args[1])->val == 0 &&
+                                  arg_temp(op->args[2])->kind == TEMP_CONST &&
+                                  arg_temp(op->args[2])->val == 0));
             }
 
             /* Input arguments are live for preceding opcodes.  */
@@ -5374,6 +5379,25 @@ static bool reuse_carry_pass(TCGContext *s)
     return changes;
 }
 
+#ifdef TCG_TARGET_HAS_carry_reuse
+/* Return true if the host carry from before @op is used after it. */
+static bool carry_used_after(TCGOp *op)
+{
+    while ((op = QTAILQ_NEXT(op, link)) != NULL) {
+        unsigned flags = tcg_op_defs[op->opc].flags;
+
+        if (flags & TCG_OPF_CARRY_IN) {
+            return true;
+        }
+        if (op->opc == INDEX_op_call ||
+            (flags & (TCG_OPF_CARRY_OUT | TCG_OPF_BB_END | TCG_OPF_BB_EXIT))) {
+            return false;
+        }
+    }
+    return false;
+}
+#endif
+
 /*
  * @op is "addci ca, 0, 0" where ca is a temp, which is used only by
  * "mov d, ca; add d, d, x" after the host carry is gone.  If x has its value
@@ -5419,6 +5443,10 @@ static bool add_carry_early(TCGContext *s, TCGOp *op)
     } while (add && add->opc == INDEX_op_insn_start);
     if (!add || add->opc != INDEX_op_add || TCGOP_TYPE(add) != TCG_TYPE_I64 ||
         add->args[0] != mov->args[0]) {
+        return false;
+    }
+    /* With an input other than 0, the addci changes the host carry. */
+    if (carry_used_after(op)) {
         return false;
     }
     for (int i = 1; i <= 2; i++) {
@@ -5485,7 +5513,8 @@ static bool add_carry_pass(TCGContext *s)
                 (add->args[1] == ca) != (add->args[2] == ca)) {
                 TCGArg x = add->args[1] == ca ? add->args[2] : add->args[1];
 
-                if (arg_temp(x)->kind != TEMP_CONST) {
+                if (arg_temp(x)->kind != TEMP_CONST &&
+                    !carry_used_after(add)) {
                     add->opc = INDEX_op_addci;
                     add->args[1] = x;
                     add->args[2] = op->args[1];
