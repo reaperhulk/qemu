@@ -12,6 +12,7 @@ tests += {
   'test-carry-chain.c': {},
   'test-div.c': {},
   'test-fault-regs.c': {},
+  'test-shift-extract.c': {},
   'test-fcvtmod.c': {
     'cflags': ['-march=rv64imafdc'],
     'qemu_args': ['-cpu', 'rva23u64'],
