@@ -4160,6 +4160,71 @@ static void carry_from_add_pass(TCGContext *s)
 }
 
 /*
+ * "shl t, x, b; shr d, t, c" with b <= c extracts bits from x.  Do that
+ * before the shl, which may overwrite x, so that d does not wait for it.
+ */
+static void extract_from_shifts_pass(TCGContext *s)
+{
+    TCGOp *op;
+
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        TCGOp *shl = op;
+        TCGType type = TCGOP_TYPE(op);
+        unsigned b, c, w = tcg_type_size(type) * 8;
+
+        if (op->opc != INDEX_op_shr ||
+            arg_temp(op->args[2])->kind != TEMP_CONST) {
+            continue;
+        }
+        for (int i = 0; i < 8; i++) {
+            const TCGOpDef *def;
+            bool writes = false;
+
+            shl = QTAILQ_PREV(shl, link);
+            if (!shl) {
+                break;
+            }
+            def = &tcg_op_defs[shl->opc];
+            if (shl->opc == INDEX_op_insn_start) {
+                continue;
+            }
+            if (shl->opc == INDEX_op_call || shl->opc == INDEX_op_set_label ||
+                (def->flags & (TCG_OPF_BB_END | TCG_OPF_BB_EXIT |
+                               TCG_OPF_COND_BRANCH))) {
+                shl = NULL;
+                break;
+            }
+            for (int j = 0; j < def->nb_oargs; j++) {
+                writes |= shl->args[j] == op->args[1];
+            }
+            if (writes) {
+                break;
+            }
+        }
+        if (!shl || shl->opc != INDEX_op_shl || TCGOP_TYPE(shl) != type ||
+            shl->args[0] != op->args[1] ||
+            arg_temp(shl->args[2])->kind != TEMP_CONST) {
+            continue;
+        }
+        b = arg_temp(shl->args[2])->val;
+        c = arg_temp(op->args[2])->val;
+        if (b && b <= c && c < w &&
+            TCG_TARGET_extract_valid(type, c - b, w - c)) {
+            TCGArg t = temp_arg(tcg_temp_new_internal(type, TEMP_EBB));
+            TCGOp *ext = tcg_op_insert_before(s, shl, INDEX_op_extract,
+                                              type, 4);
+
+            ext->args[0] = t;
+            ext->args[1] = shl->args[1];
+            ext->args[2] = c - b;
+            ext->args[3] = w - c;
+            op->opc = INDEX_op_mov;
+            op->args[1] = t;
+        }
+    }
+}
+
+/*
  * Liveness analysis: Verify the lifetime of TEMP_TB, and reduce
  * to TEMP_EBB, if possible.
  */
@@ -7371,6 +7436,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 
     dead_store_pass(s);
     fold_ldst_offset_pass(s);
+    extract_from_shifts_pass(s);
     carry_from_add_pass(s);
     reachable_code_pass(s);
     liveness_pass_0(s);
