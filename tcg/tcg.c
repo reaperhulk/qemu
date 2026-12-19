@@ -2377,6 +2377,11 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
         return true;
 
     case INDEX_op_qemu_ld:
+        /* See fuse_pair_ld. */
+        if (type == TCG_TYPE_V128 && (flags & TCGOP_QEMU_LD_TO_VEC)) {
+            return has_type;
+        }
+        /* fall through */
     case INDEX_op_qemu_st:
         tcg_debug_assert(type <= TCG_TYPE_REG);
         return true;
@@ -4485,6 +4490,58 @@ static void assert_carry_dead_or_reused(TCGContext *s)
 #endif
 }
 
+/*
+ * Turn "ld a, addr; ld b, addr + 8; pair_vec v, b, a" into one load, if
+ * @op, the pair_vec, is the last use of both.  Liveness then has seen
+ * everything after @op, and the caller goes on with the op before it.
+ */
+static bool fuse_pair_ld(TCGContext *s, TCGOp *op)
+{
+#ifdef TCG_TARGET_HAS_qemu_ld_to_vec
+    TCGOp *hi = QTAILQ_PREV(op, link), *lo;
+    TCGArg oi;
+
+    /* The second load has the first half of the vector. */
+    if (hi->opc != INDEX_op_qemu_ld ||
+        !(TCGOP_FLAGS(hi) & TCGOP_QEMU_LD_TO_VEC) ||
+        hi->args[0] != op->args[1] ||
+        !(arg_temp(op->args[1])->state & TS_DEAD) ||
+        !(arg_temp(op->args[2])->state & TS_DEAD)) {
+        return false;
+    }
+    lo = QTAILQ_PREV(hi, link);
+    if (lo && lo->opc == INDEX_op_add) {
+        /* The address of the second load, before the 8 was folded. */
+        if (lo->args[0] == hi->args[1]) {
+            return false;
+        }
+        lo = QTAILQ_PREV(lo, link);
+    }
+    if (!lo || lo->opc != INDEX_op_qemu_ld ||
+        !(TCGOP_FLAGS(lo) & TCGOP_QEMU_LD_TO_VEC) ||
+        lo->args[0] != op->args[2] || lo->args[0] == hi->args[0] ||
+        lo->args[1] != hi->args[1]) {
+        return false;
+    }
+    oi = lo->args[2];
+    if ((uint32_t)oi != (uint32_t)hi->args[2] ||
+        sextract64(oi, 32, 32) + 8 != sextract64(hi->args[2], 32, 32) ||
+        !tcg_target_qemu_ld_swapped_pair(s, get_memop(oi))) {
+        return false;
+    }
+
+    op->opc = INDEX_op_qemu_ld;
+    op->args[1] = lo->args[1];
+    op->args[2] = oi;
+    TCGOP_FLAGS(op) = TCGOP_QEMU_LD_TO_VEC;
+    tcg_op_remove(s, lo);
+    tcg_op_remove(s, hi);
+    return true;
+#else
+    return false;
+#endif
+}
+
 /* Liveness analysis : update the opc_arg_life array to tell if a
    given input arguments is dead. Instructions updating dead
    temporaries are removed. */
@@ -4630,6 +4687,14 @@ liveness_pass_1(TCGContext *s)
         case INDEX_op_insn_start:
             assert_carry_dead_or_reused(s);
             break;
+        case INDEX_op_pair_vec:
+            if (arg_temp(op->args[0])->state != TS_DEAD &&
+                fuse_pair_ld(s, op)) {
+                opc = op->opc;
+                op_prev = QTAILQ_PREV(op, link);
+                goto do_not_remove;
+            }
+            goto do_default;
         case INDEX_op_discard:
             /* mark the temporary as dead */
             ts = arg_temp(op->args[0]);
