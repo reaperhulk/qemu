@@ -1794,7 +1794,10 @@ void tcg_gen_gvec_pair_i64(uint32_t dofs, TCGv_i64 lo, TCGv_i64 hi)
 
         tcg_gen_pair_i64_vec(t, lo, hi);
         tcg_gen_st_vec(t, tcg_env, dofs);
-        tcg_temp_free_vec(t);
+        /*
+         * Do not free T: the optimizer uses it in place of later loads
+         * from DOFS, which it cannot do once T has been reused.
+         */
     } else {
         tcg_gen_st_i64(lo, tcg_env, dofs + 8 * HOST_BIG_ENDIAN);
         tcg_gen_st_i64(hi, tcg_env, dofs + 8 * !HOST_BIG_ENDIAN);
