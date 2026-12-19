@@ -538,6 +538,8 @@ static bool trans_ADDEX(DisasContext *ctx, arg_X *a)
     REQUIRE_INSNS_FLAGS2(ctx, ISA300);
     gen_op_arith_add(ctx, cpu_gpr[a->rt], cpu_gpr[a->ra], cpu_gpr[a->rb],
                      cpu_ov, cpu_ov32, true, true, false, false);
+    /* This left OV32 in the format of env->ca32. */
+    tcg_gen_extract_tl(cpu_ov32, cpu_ov32, CA32_RAW_BIT, 1);
     return true;
 }
 
