@@ -258,6 +258,12 @@ QEMU_ARG_NONNULL
 void tcg_gen_dup_i64_vec(unsigned vece, TCGv_vec, TCGv_i64);
 /* Only for hosts and types that support INDEX_op_pair_vec. */
 void tcg_gen_pair_i64_vec(TCGv_vec r, TCGv_i64 lo, TCGv_i64 hi);
+/*
+ * For each byte i of the 16: r[i] = a[idx[i]], in host byte order.
+ * The bytes of @idx must be below 16.
+ * Only for hosts and types that support INDEX_op_shufb_vec.
+ */
+void tcg_gen_shufb_vec(TCGv_vec r, TCGv_vec a, TCGv_vec idx);
 QEMU_ARG_NONNULL
 void tcg_gen_dup_mem_vec(unsigned vece, TCGv_vec, TCGv_ptr, tcg_target_long);
 QEMU_ARG_NONNULL
