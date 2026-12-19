@@ -2410,6 +2410,42 @@ static const TCGOutOpQemuLdSt2 outop_qemu_st2 = {
     .out = tgen_qemu_st2,
 };
 
+/*
+ * Return true if the code for @op does not change CF while carry_live.
+ * INDEX_op_mul may be listed if INDEX_op_mulu2 does not change it.
+ */
+static bool tcg_target_op_keeps_carry(TCGContext *s, const TCGOp *op)
+{
+    switch (op->opc) {
+    case INDEX_op_mov:
+    case INDEX_op_not:
+    case INDEX_op_add:
+    case INDEX_op_ld:
+    case INDEX_op_ld32u:
+    case INDEX_op_ld32s:
+    case INDEX_op_st:
+    case INDEX_op_st32:
+        return true;
+    case INDEX_op_mul:
+    case INDEX_op_muluh:
+    case INDEX_op_mulu2:
+        return have_bmi2;
+    case INDEX_op_qemu_ld:
+    case INDEX_op_qemu_st:
+        if (!tcg_use_softmmu) {
+            MemOp opc = get_memop(op->args[2]);
+            MemOp size = opc & MO_SIZE;
+
+            return (size == MO_32 || size == MO_64) &&
+                   atom_and_align_for_opc(s, opc, MO_ATOM_WITHIN16,
+                                          false).align == 0;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
 static void tcg_out_exit_tb(TCGContext *s, uintptr_t a0)
 {
     /* Reuse the zeroing that exists for goto_ptr.  */
@@ -2485,9 +2521,9 @@ static void tgen_add(TCGContext *s, TCGType type,
         return;
     }
 
-    if (a0 == a1) {
+    if (a0 == a1 && !s->carry_live) {
         tgen_arithr(s, ARITH_ADD + rexw, a0, a2);
-    } else if (a0 == a2) {
+    } else if (a0 == a2 && !s->carry_live) {
         tgen_arithr(s, ARITH_ADD + rexw, a0, a1);
     } else {
         tcg_out_modrm_sib_offset(s, OPC_LEA + rexw, a0, a1, a2, 0, 0);
@@ -2499,7 +2535,7 @@ static void tgen_addi(TCGContext *s, TCGType type,
 {
     int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
 
-    if (a0 == a1) {
+    if (a0 == a1 && !s->carry_live) {
         tgen_arithi(s, ARITH_ADD + rexw, a0, a2, false);
     } else {
         tcg_out_modrm_sib_offset(s, OPC_LEA + rexw, a0, a1, -1, 0, a2);
@@ -2581,7 +2617,10 @@ static void tgen_addci_rii(TCGContext *s, TCGType type, TCGReg a0,
                            tcg_target_long a1, tcg_target_long a2)
 {
     if (a2 == 0) {
-        /* Implement 0 + 0 + C with -(x - x - c). */
+        /*
+         * Implement 0 + 0 + C with -(x - x - c).
+         * Both insns leave CF == C; see TCGOP_ADDCI_KEEPS_CARRY.
+         */
         tgen_arithr(s, ARITH_SBB, a0, a0);
         tcg_out_modrm(s, OPC_GRP3_Ev, EXT3_NEG, a0);
     } else {

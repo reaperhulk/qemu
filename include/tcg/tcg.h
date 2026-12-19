@@ -349,6 +349,9 @@ struct TCGOp {
 #define TCGOP_FLAGS(X)    (X)->param2
 #define TCGOP_VECE(X)     (X)->param2
 
+/* For INDEX_op_addci: set by liveness, a later op uses the same carry-in. */
+#define TCGOP_ADDCI_KEEPS_CARRY  1
+
 /* Make sure operands fit in the bitfields above.  */
 QEMU_BUILD_BUG_ON(NB_OPS > (1 << 8));
 
