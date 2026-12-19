@@ -1787,6 +1787,20 @@ void tcg_gen_gvec_dup_i32(unsigned vece, uint32_t dofs, uint32_t oprsz,
     tcg_gen_gvec_dup_i32_var(vece, tcg_env, dofs, oprsz, maxsz, in);
 }
 
+void tcg_gen_gvec_pair_i64(uint32_t dofs, TCGv_i64 lo, TCGv_i64 hi)
+{
+    if (tcg_op_supported(INDEX_op_pair_vec, TCG_TYPE_V128, 0)) {
+        TCGv_vec t = tcg_temp_new_vec(TCG_TYPE_V128);
+
+        tcg_gen_pair_i64_vec(t, lo, hi);
+        tcg_gen_st_vec(t, tcg_env, dofs);
+        tcg_temp_free_vec(t);
+    } else {
+        tcg_gen_st_i64(lo, tcg_env, dofs + 8 * HOST_BIG_ENDIAN);
+        tcg_gen_st_i64(hi, tcg_env, dofs + 8 * !HOST_BIG_ENDIAN);
+    }
+}
+
 void tcg_gen_gvec_dup_i64(unsigned vece, uint32_t dofs, uint32_t oprsz,
                           uint32_t maxsz, TCGv_i64 in)
 {

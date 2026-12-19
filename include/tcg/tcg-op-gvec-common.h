@@ -457,6 +457,12 @@ void tcg_gen_gvec_dup_imm(unsigned vece, uint32_t dofs, uint32_t s,
                           uint32_t m, uint64_t imm);
 void tcg_gen_gvec_dup_i32(unsigned vece, uint32_t dofs, uint32_t s,
                           uint32_t m, TCGv_i32);
+/*
+ * Set the 16 bytes at @dofs to the 128-bit value @hi:@lo with a single
+ * store where the host can, so that a later 16-byte load of them can be
+ * forwarded from the store buffer.
+ */
+void tcg_gen_gvec_pair_i64(uint32_t dofs, TCGv_i64 lo, TCGv_i64 hi);
 void tcg_gen_gvec_dup_i64(unsigned vece, uint32_t dofs, uint32_t s,
                           uint32_t m, TCGv_i64);
 
