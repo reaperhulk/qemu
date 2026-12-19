@@ -2836,6 +2836,49 @@ static void gen_vshasigmaw_pair_vec(unsigned vece, TCGv_vec d, TCGv_vec a,
     tcg_gen_bitsel_vec(MO_64, d, m, d, t);
 }
 
+/*
+ * The same for hosts without vector rotates.  With a word replicated over
+ * its doubleword, one 64-bit shift rotates it: right for the low word's
+ * result, left for the high word's.
+ */
+static void gen_vshasigmaw_pair_dup_vec(unsigned vece, TCGv_vec d, TCGv_vec a,
+                                        int64_t c)
+{
+    int st2 = (c >> 1) & 2;
+    const int *rh = vshasigmaw_rot[st2 | ((c >> 1) & 1)];
+    const int *rl = vshasigmaw_rot[st2 | (c & 1)];
+    TCGv_vec m = tcg_constant_vec_matching(d, MO_64, 0xffffffffull);
+    TCGv_vec w = tcg_temp_new_vec_matching(d);
+    TCGv_vec ww = tcg_temp_new_vec_matching(d);
+    TCGv_vec t = tcg_temp_new_vec_matching(d);
+    TCGv_vec lo = tcg_temp_new_vec_matching(d);
+    TCGv_vec hi = tcg_temp_new_vec_matching(d);
+
+    tcg_gen_and_vec(MO_64, w, a, m);
+    tcg_gen_shli_vec(MO_64, ww, a, 32);
+    tcg_gen_or_vec(MO_64, ww, ww, w);
+    tcg_gen_shri_vec(MO_64, lo, ww, rl[0]);
+    tcg_gen_shri_vec(MO_64, t, ww, rl[1]);
+    tcg_gen_xor_vec(MO_64, lo, lo, t);
+    tcg_gen_shri_vec(MO_64, t, st2 ? ww : w, rl[2]);
+    tcg_gen_xor_vec(MO_64, lo, lo, t);
+
+    tcg_gen_andc_vec(MO_64, w, a, m);
+    tcg_gen_shri_vec(MO_64, ww, a, 32);
+    tcg_gen_or_vec(MO_64, ww, ww, w);
+    tcg_gen_shli_vec(MO_64, hi, ww, 32 - rh[0]);
+    tcg_gen_shli_vec(MO_64, t, ww, 32 - rh[1]);
+    tcg_gen_xor_vec(MO_64, hi, hi, t);
+    if (st2) {
+        tcg_gen_shli_vec(MO_64, t, ww, 32 - rh[2]);
+    } else {
+        tcg_gen_shri_vec(MO_64, t, w, rh[2]);
+    }
+    tcg_gen_xor_vec(MO_64, hi, hi, t);
+
+    tcg_gen_bitsel_vec(MO_64, d, m, lo, hi);
+}
+
 static void gen_vshasigma(DisasContext *ctx, unsigned vece)
 {
     static const TCGOpcode vecop_list[] = {
@@ -2861,6 +2904,15 @@ static void gen_vshasigma(DisasContext *ctx, unsigned vece)
         .opt_opc = vecop_list,
         .vece = MO_64
     };
+    static const TCGOpcode shi_list[] = {
+        INDEX_op_shli_vec, INDEX_op_shri_vec, 0
+    };
+    static const GVecGen2i pair_dup_op = {
+        .fni8 = gen_vshasigmaw_pair_i64,
+        .fniv = gen_vshasigmaw_pair_dup_vec,
+        .opt_opc = shi_list,
+        .vece = MO_64
+    };
     int st_six = rB(ctx->opcode);
     int st2 = st_six & 0x10 ? 2 : 0;
     int six = st_six & 0xf;
@@ -2878,8 +2930,11 @@ static void gen_vshasigma(DisasContext *ctx, unsigned vece)
                             st2 | (six & 1), &ops[0]);
         } else if ((six >> 2) == (six & 3)) {
             /* Both doublewords compute the same two functions. */
+            bool rot = tcg_can_emit_vec_op(INDEX_op_rotli_vec,
+                                           TCG_TYPE_V128, MO_32) > 0;
+
             tcg_gen_gvec_2i(avr_full_offset(rd), avr_full_offset(ra), 16, 16,
-                            st2 * 2 | (six & 3), &pair_op);
+                            st2 * 2 | (six & 3), rot ? &pair_op : &pair_dup_op);
         } else {
             TCGv_i64 hi = tcg_temp_new_i64();
             TCGv_i64 lo = tcg_temp_new_i64();
