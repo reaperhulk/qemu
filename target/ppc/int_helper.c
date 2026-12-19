@@ -31,6 +31,11 @@
 #include "qemu/guest-random.h"
 #include "tcg/tcg-gvec-desc.h"
 
+#ifdef __x86_64__
+#include <immintrin.h>
+#include "host/cpuinfo.h"
+#endif
+
 #include "helper_regs.h"
 /*****************************************************************************/
 /* Fixed point operations helpers */
@@ -1235,10 +1240,36 @@ void HELPER(VMODUQ)(ppc_avr_t *t, ppc_avr_t *a, ppc_avr_t *b)
     }
 }
 
+#ifdef __x86_64__
+/*
+ * PSHUFB looks up 16 bytes at once.  VsrB(i) is byte 15 - i of the host
+ * vector, so inverting the low four bits of the control gives host indexes.
+ */
+static void __attribute__((target("avx")))
+vperm_avx(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b, ppc_avr_t *c)
+{
+    __m128i ctl = _mm_load_si128((const __m128i *)c);
+    __m128i idx = _mm_andnot_si128(ctl, _mm_set1_epi8(0xf));
+    __m128i va = _mm_shuffle_epi8(_mm_load_si128((const __m128i *)a), idx);
+    __m128i vb = _mm_shuffle_epi8(_mm_load_si128((const __m128i *)b), idx);
+
+    /* Bit 4 of each control byte selects B; move it to the sign bit. */
+    _mm_store_si128((__m128i *)r,
+                    _mm_blendv_epi8(va, vb, _mm_slli_epi16(ctl, 3)));
+}
+#endif
+
 void HELPER(VPERM)(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b, ppc_avr_t *c)
 {
     ppc_avr_t result;
     int i;
+
+#ifdef __x86_64__
+    if (likely(cpuinfo & CPUINFO_AVX1)) {
+        vperm_avx(r, a, b, c);
+        return;
+    }
+#endif
 
     for (i = 0; i < ARRAY_SIZE(r->u8); i++) {
         int s = c->VsrB(i) & 0x1f;
