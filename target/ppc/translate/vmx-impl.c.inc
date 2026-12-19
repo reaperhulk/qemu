@@ -1913,17 +1913,42 @@ TRANS(VINSERTD, do_vinsert_VX_uim4, 8, gen_helper_VINSDLX)
 
 static void gen_vsldoi(DisasContext *ctx)
 {
-    TCGv_ptr ra, rb, rd;
-    TCGv_i32 sh;
+    int sh = VSH(ctx->opcode) & 0xf;
+    TCGv_i64 hi, lo, t;
+
     if (unlikely(!ctx->altivec_enabled)) {
         gen_exception(ctx, POWERPC_EXCP_VPU);
         return;
     }
-    ra = gen_avr_ptr(rA(ctx->opcode));
-    rb = gen_avr_ptr(rB(ctx->opcode));
-    rd = gen_avr_ptr(rD(ctx->opcode));
-    sh = tcg_constant_i32(VSH(ctx->opcode));
-    gen_helper_vsldoi(rd, ra, rb, sh);
+
+    /*
+     * The result is bytes [sh, sh + 15] of vA:vB.  Select the three
+     * doublewords of vA:vB that the result spans, then funnel-shift
+     * adjacent pairs.  All sources are read before vD is written, as
+     * vD may be vA or vB.
+     */
+    hi = tcg_temp_new_i64();
+    lo = tcg_temp_new_i64();
+    if (sh < 8) {
+        get_avr64(hi, rA(ctx->opcode), true);
+        get_avr64(lo, rA(ctx->opcode), false);
+    } else {
+        get_avr64(hi, rA(ctx->opcode), false);
+        get_avr64(lo, rB(ctx->opcode), true);
+        sh -= 8;
+    }
+    if (sh != 0) {
+        t = tcg_temp_new_i64();
+        if (VSH(ctx->opcode) & 8) {
+            get_avr64(t, rB(ctx->opcode), false);
+        } else {
+            get_avr64(t, rB(ctx->opcode), true);
+        }
+        tcg_gen_extract2_i64(hi, lo, hi, 64 - sh * 8);
+        tcg_gen_extract2_i64(lo, t, lo, 64 - sh * 8);
+    }
+    set_avr64(rD(ctx->opcode), hi, true);
+    set_avr64(rD(ctx->opcode), lo, false);
 }
 
 static bool trans_VSLDBI(DisasContext *ctx, arg_VN *a)
