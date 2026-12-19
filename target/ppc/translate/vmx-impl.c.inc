@@ -24,6 +24,39 @@ static inline void set_avr64(int regno, TCGv_i64 src, bool high)
     tcg_gen_st_i64(src, tcg_env, avr64_offset(regno, high));
 }
 
+/*
+ * Set both doublewords of a VSR.  Vector insns read the register with one
+ * 16-byte load, and a host cannot forward two 8-byte stores to such a load:
+ * it stalls until both stores have left the store buffer.  So build the
+ * value in a host vector register and store it whole.
+ */
+static void set_cpu_vsr_pair(int n, TCGv_i64 high, TCGv_i64 low)
+{
+    static const ppc_vsr_t high_mask = { .VsrD(0) = -1 };
+
+    if (high == low) {
+        tcg_gen_gvec_dup_i64(MO_64, vsr_full_offset(n), 16, 16, high);
+    } else if (tcg_can_emit_vec_op(INDEX_op_and_vec, TCG_TYPE_V128, MO_64)) {
+        TCGv_vec h = tcg_temp_new_vec(TCG_TYPE_V128);
+        TCGv_vec l = tcg_temp_new_vec(TCG_TYPE_V128);
+        TCGv_vec m = tcg_temp_new_vec(TCG_TYPE_V128);
+
+        tcg_gen_dup_i64_vec(MO_64, h, high);
+        tcg_gen_dup_i64_vec(MO_64, l, low);
+        tcg_gen_ld_vec(m, tcg_constant_ptr(&high_mask), 0);
+        tcg_gen_bitsel_vec(MO_64, h, m, h, l);
+        tcg_gen_st_vec(h, tcg_env, vsr_full_offset(n));
+    } else {
+        tcg_gen_st_i64(high, tcg_env, vsr64_offset(n, true));
+        tcg_gen_st_i64(low, tcg_env, vsr64_offset(n, false));
+    }
+}
+
+static void set_avr64_pair(int regno, TCGv_i64 high, TCGv_i64 low)
+{
+    set_cpu_vsr_pair(regno + 32, high, low);
+}
+
 static inline void get_avr_full(TCGv_i128 dst, int regno)
 {
     tcg_gen_ld_i128(dst, tcg_env, avr_full_offset(regno));
@@ -1947,8 +1980,7 @@ static void gen_vsldoi(DisasContext *ctx)
         tcg_gen_extract2_i64(hi, lo, hi, 64 - sh * 8);
         tcg_gen_extract2_i64(lo, t, lo, 64 - sh * 8);
     }
-    set_avr64(rD(ctx->opcode), hi, true);
-    set_avr64(rD(ctx->opcode), lo, false);
+    set_avr64_pair(rD(ctx->opcode), hi, lo);
 }
 
 static bool trans_VSLDBI(DisasContext *ctx, arg_VN *a)
@@ -2802,8 +2834,7 @@ static void gen_vshasigma(DisasContext *ctx, unsigned vece)
             get_avr64(lo, ra, false);
             gen_vshasigmaw_pair_i64(hi, hi, st2 * 2 | (six >> 2));
             gen_vshasigmaw_pair_i64(lo, lo, st2 * 2 | (six & 3));
-            set_avr64(rd, hi, true);
-            set_avr64(rd, lo, false);
+            set_avr64_pair(rd, hi, lo);
         }
     } else {
         /* Only SIX bits 0 and 2 are used, for elements 0 and 1. */
@@ -2821,8 +2852,7 @@ static void gen_vshasigma(DisasContext *ctx, unsigned vece)
             get_avr64(lo, ra, false);
             gen_vshasigmad_i64(hi, hi, f0);
             gen_vshasigmad_i64(lo, lo, f1);
-            set_avr64(rd, hi, true);
-            set_avr64(rd, lo, false);
+            set_avr64_pair(rd, hi, lo);
         }
     }
 }

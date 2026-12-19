@@ -10,32 +10,6 @@ static inline void set_cpu_vsr(int n, TCGv_i64 src, bool high)
     tcg_gen_st_i64(src, tcg_env, vsr64_offset(n, high));
 }
 
-/*
- * Set both doublewords of a VSR.  Vector insns read the register with one
- * 16-byte load, and a host cannot forward two 8-byte stores to such a load:
- * it stalls until both stores have left the store buffer.  So build the
- * value in a host vector register and store it whole.
- */
-static void set_cpu_vsr_pair(int n, TCGv_i64 high, TCGv_i64 low)
-{
-    static const ppc_vsr_t high_mask = { .VsrD(0) = -1 };
-
-    if (tcg_can_emit_vec_op(INDEX_op_and_vec, TCG_TYPE_V128, MO_64)) {
-        TCGv_vec h = tcg_temp_new_vec(TCG_TYPE_V128);
-        TCGv_vec l = tcg_temp_new_vec(TCG_TYPE_V128);
-        TCGv_vec m = tcg_temp_new_vec(TCG_TYPE_V128);
-
-        tcg_gen_dup_i64_vec(MO_64, h, high);
-        tcg_gen_dup_i64_vec(MO_64, l, low);
-        tcg_gen_ld_vec(m, tcg_constant_ptr(&high_mask), 0);
-        tcg_gen_bitsel_vec(MO_64, h, m, h, l);
-        tcg_gen_st_vec(h, tcg_env, vsr_full_offset(n));
-    } else {
-        set_cpu_vsr(n, high, true);
-        set_cpu_vsr(n, low, false);
-    }
-}
-
 static inline void get_vsr_full(TCGv_i128 dst, int reg)
 {
     tcg_gen_ld_i128(dst, tcg_env, vsr_full_offset(reg));
@@ -1326,22 +1300,11 @@ static bool trans_XXPERMDI(DisasContext *ctx, arg_XX3_dm *a)
     REQUIRE_VSX(ctx);
 
     t0 = tcg_temp_new_i64();
+    t1 = tcg_temp_new_i64();
 
-    if (unlikely(a->xt == a->xa || a->xt == a->xb)) {
-        t1 = tcg_temp_new_i64();
-
-        get_cpu_vsr(t0, a->xa, (a->dm & 2) == 0);
-        get_cpu_vsr(t1, a->xb, (a->dm & 1) == 0);
-
-        set_cpu_vsr(a->xt, t0, true);
-        set_cpu_vsr(a->xt, t1, false);
-    } else {
-        get_cpu_vsr(t0, a->xa, (a->dm & 2) == 0);
-        set_cpu_vsr(a->xt, t0, true);
-
-        get_cpu_vsr(t0, a->xb, (a->dm & 1) == 0);
-        set_cpu_vsr(a->xt, t0, false);
-    }
+    get_cpu_vsr(t0, a->xa, (a->dm & 2) == 0);
+    get_cpu_vsr(t1, a->xb, (a->dm & 1) == 0);
+    set_cpu_vsr_pair(a->xt, t0, t1);
     return true;
 }
 
@@ -1852,8 +1815,7 @@ static void gen_xxsldwi(DisasContext *ctx)
         }
     }
 
-    set_cpu_vsr(xT(ctx->opcode), xth, true);
-    set_cpu_vsr(xT(ctx->opcode), xtl, false);
+    set_cpu_vsr_pair(xT(ctx->opcode), xth, xtl);
 }
 
 static bool do_vsx_extract_insert(DisasContext *ctx, arg_XX2_uim *a,
