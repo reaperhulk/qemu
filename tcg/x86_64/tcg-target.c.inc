@@ -2158,6 +2158,13 @@ static void tcg_out_qemu_ld_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
         if (datalo >= 16) {
             /* See tcg_target_qemu_ld_to_vec. */
             tcg_debug_assert(!use_movbe);
+            if (type == TCG_TYPE_V128) {
+                /* See tcg_target_qemu_ld_swapped_pair. */
+                tcg_out_vex_modrm_sib_offset(s, OPC_PSHUFD + h.seg, datalo, 0,
+                                             h.base, h.index, 0, h.ofs);
+                tcg_out8(s, 0x4e);
+                break;
+            }
             tcg_out_vex_modrm_sib_offset(s, OPC_MOVQ_VqWq + h.seg, datalo, 0,
                                          h.base, h.index, 0, h.ofs);
             break;
@@ -2256,6 +2263,17 @@ static bool tcg_target_qemu_ld_to_vec(TCGContext *s, MemOp opc)
 {
     return (opc & (MO_BSWAP | MO_SIZE)) == MO_64 &&
            atom_and_align_for_opc(s, opc, MO_ATOM_WITHIN16, false).align == 0;
+}
+
+/*
+ * Whether two adjacent loads of @opc that satisfy tcg_target_qemu_ld_to_vec
+ * may be a single 16-byte one that swaps them, which is a TCG_TYPE_V128
+ * load of @opc.  Hosts with atomic aligned 16-byte loads split others only
+ * at a cache line, which does not tear a doubleword that is aligned.
+ */
+static bool tcg_target_qemu_ld_swapped_pair(TCGContext *s, MemOp opc)
+{
+    return cpuinfo & CPUINFO_ATOMIC_VMOVDQA;
 }
 
 static TCGConstraintSetIndex cset_qemu_ld(TCGType type, unsigned flags)
