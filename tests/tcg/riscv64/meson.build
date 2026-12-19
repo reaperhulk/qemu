@@ -8,6 +8,7 @@ tests += tcg_tests['multiarch-linux-user']['tests']
 tests += {
   'noexec.c': {},
   'test-aes.c': {'qemu_args': ['-cpu', 'rva23u64,zk=on']},
+  'test-add-carry.c': {},
   'test-carry-chain.c': {},
   'test-div.c': {},
   'test-fault-regs.c': {},
