@@ -23,6 +23,7 @@ tests += {
   '../ppc64/byte_reverse.c': {'cc_feat': 'power10', 'qemu_args': ['-cpu', 'POWER10']},
   '../ppc64/fault-regs.c': {},
   '../ppc64/carry_fault.c': {'qemu_args': ['-cpu', 'POWER9']},
+  '../ppc64/mul_pair.c': {},
   '../ppc64/mffsce.c': {},
   '../ppc64/mtfsf.c': {},
   '../ppc64/non_signalling_xscv.c': {'cc_feat': 'power8'},
