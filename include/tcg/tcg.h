@@ -352,6 +352,12 @@ struct TCGOp {
 /* For INDEX_op_addci: set by liveness, a later op uses the same carry-in. */
 #define TCGOP_ADDCI_KEEPS_CARRY  1
 
+/*
+ * For INDEX_op_qemu_ld: the output goes to a vector register.
+ * The low bits may hold the MO_SIZE of the access.
+ */
+#define TCGOP_QEMU_LD_TO_VEC     0x80
+
 /* Make sure operands fit in the bitfields above.  */
 QEMU_BUILD_BUG_ON(NB_OPS > (1 << 8));
 

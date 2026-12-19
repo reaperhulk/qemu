@@ -36,6 +36,9 @@
 /* "addci x, 0, 0" leaves CF alone, and so do the ops that we list. */
 #define TCG_TARGET_HAS_carry_reuse      1
 
+/* An inline 64-bit guest load can go straight to a vector register. */
+#define TCG_TARGET_HAS_qemu_ld_to_vec   1
+
 /* We do not support older SSE systems, only beginning with AVX1.  */
 #define TCG_TARGET_HAS_v64              have_avx1
 #define TCG_TARGET_HAS_v128             have_avx1

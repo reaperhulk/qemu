@@ -2155,6 +2155,13 @@ static void tcg_out_qemu_ld_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
         }
         break;
     case MO_UQ:
+        if (datalo >= 16) {
+            /* See tcg_target_qemu_ld_to_vec. */
+            tcg_debug_assert(!use_movbe);
+            tcg_out_vex_modrm_sib_offset(s, OPC_MOVQ_VqWq + h.seg, datalo, 0,
+                                         h.base, h.index, 0, h.ofs);
+            break;
+        }
         tcg_out_modrm_sib_offset(s, movop + P_REXW + h.seg, datalo,
                                  h.base, h.index, 0, h.ofs);
         break;
@@ -2245,8 +2252,20 @@ static void tgen_qemu_ld(TCGContext *s, TCGType type, TCGReg data,
     }
 }
 
+static bool tcg_target_qemu_ld_to_vec(TCGContext *s, MemOp opc)
+{
+    return (opc & (MO_BSWAP | MO_SIZE)) == MO_64 &&
+           atom_and_align_for_opc(s, opc, MO_ATOM_WITHIN16, false).align == 0;
+}
+
+static TCGConstraintSetIndex cset_qemu_ld(TCGType type, unsigned flags)
+{
+    return flags & TCGOP_QEMU_LD_TO_VEC ? C_O1_I1(x, L) : C_O1_I1(r, L);
+}
+
 static const TCGOutOpQemuLdSt outop_qemu_ld = {
-    .base.static_constraint = C_O1_I1(r, L),
+    .base.static_constraint = C_Dynamic,
+    .base.dynamic_constraint = cset_qemu_ld,
     .out = tgen_qemu_ld,
 };
 
@@ -4021,7 +4040,17 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
         break;
 
     case INDEX_op_pair_vec:
-        tcg_out_pair_to_vec(s, TCG_TYPE_I64, a0, a1, a2);
+        if (a2 < 16) {
+            tcg_out_mov(s, TCG_TYPE_I64, TCG_TMP_VEC, a1);
+            tcg_out_vex_modrm(s, OPC_PINSRD + P_REXW, a0, TCG_TMP_VEC, a2);
+            tcg_out8(s, 1);
+        } else {
+            if (a1 < 16) {
+                tcg_out_mov(s, TCG_TYPE_I64, TCG_TMP_VEC, a1);
+                a1 = TCG_TMP_VEC;
+            }
+            tcg_out_vex_modrm(s, OPC_PUNPCKLQDQ, a0, a1, a2);
+        }
         break;
 
     case INDEX_op_x86_psrldq_vec:
@@ -4048,7 +4077,7 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
         return C_O0_I2(x, r);
 
     case INDEX_op_pair_vec:
-        return C_O1_I2(x, r, r);
+        return C_O1_I2(x, rx, rx);
 
     case INDEX_op_add_vec:
     case INDEX_op_sub_vec:
