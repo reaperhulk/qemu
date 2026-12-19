@@ -16,6 +16,8 @@
 #define XER_CA    (1ull << 29)
 #define XER_CA32  (1ull << 18)
 #define XER_BITS  (XER_CA | XER_CA32)
+#define XER_OV    (1ull << 30)
+#define XER_OV32  (1ull << 19)
 #define PT_XER    37
 
 typedef struct {
@@ -123,6 +125,29 @@ INSNS(FUNCS)
 /* mtxer alone: the bits must come back as written. */
 DEF(mtxer, "mr %[r], %[a]")
 
+/* The same add, with OV and OV32 in place of CA and CA32. */
+DEF(addex, "addex %[r], %[a], %[b], 0")
+
+static int test_addex(uint64_t a, uint64_t b, int c)
+{
+    int ov, ov32;
+    uint64_t res = model_add(a, b, c, &ov, &ov32);
+    Out o = do_addex(a, b, c ? XER_OV : 0);
+    uint64_t want = (ov ? XER_OV : 0) | (ov32 ? XER_OV32 : 0);
+    unsigned crf = ov << 3 | ov32 << 2;
+
+    if (o.res != res || o.xer != want || o.xer2 != want || sig_xer != want ||
+        (o.cr >> 28 & 15) != crf || (o.cr2 >> 28 & 15) != crf) {
+        printf("FAIL: addex a=%016llx b=%016llx ov=%d: res %016llx "
+               "want %016llx, xer %llx %llx %llx want %llx\n",
+               (long long)a, (long long)b, c, (long long)o.res,
+               (long long)res, (long long)o.xer, (long long)o.xer2,
+               (long long)sig_xer, (long long)want);
+        return 1;
+    }
+    return 0;
+}
+
 static int check(const char *name, Out o, uint64_t res, int ca, int ca32,
                  uint64_t a, uint64_t b, uint64_t xer)
 {
@@ -159,6 +184,7 @@ static int test(uint64_t a, uint64_t b)
         INSNS(RUN)
         bad |= check("mtxer", do_mtxer(a, b, xer), a, i & 1, i >> 1,
                      a, b, xer);
+        bad |= test_addex(a, b, i & 1);
     }
     return bad;
 }
