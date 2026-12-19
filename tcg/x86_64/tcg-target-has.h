@@ -66,6 +66,7 @@
 #define TCG_TARGET_HAS_tst_vec          have_avx512bw
 #define TCG_TARGET_HAS_pair_vec         1
 #define TCG_TARGET_HAS_shufb_vec        1
+#define TCG_TARGET_HAS_mulu32_vec       1
 
 #define TCG_TARGET_HAS_qemu_cmpxchg_op
 #define TCG_TARGET_HAS_qemu_cmpxchg     (!tcg_use_softmmu)

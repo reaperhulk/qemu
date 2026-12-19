@@ -140,6 +140,7 @@ DEF(mov_vec, 1, 1, 0, TCG_OPF_VECTOR | TCG_OPF_NOT_PRESENT)
 DEF(dup_vec, 1, 1, 0, TCG_OPF_VECTOR)
 DEF(pair_vec, 1, 2, 0, TCG_OPF_VECTOR)
 DEF(shufb_vec, 1, 2, 0, TCG_OPF_VECTOR)
+DEF(mulu32_vec, 1, 2, 0, TCG_OPF_VECTOR)
 
 DEF(ld_vec, 1, 1, 1, TCG_OPF_VECTOR)
 DEF(st_vec, 0, 2, 1, TCG_OPF_VECTOR)
