@@ -3544,8 +3544,42 @@ TRANS_FLAGS(ALTIVEC, VMULEUH, do_vx_helper, gen_helper_VMULEUH)
 TRANS_FLAGS(ALTIVEC, VMULOUH, do_vx_helper, gen_helper_VMULOUH)
 TRANS_FLAGS2(ISA207, VMULESW, do_vx_helper, gen_helper_VMULESW)
 TRANS_FLAGS2(ISA207, VMULOSW, do_vx_helper, gen_helper_VMULOSW)
-TRANS_FLAGS2(ISA207, VMULEUW, do_vx_helper, gen_helper_VMULEUW)
-TRANS_FLAGS2(ISA207, VMULOUW, do_vx_helper, gen_helper_VMULOUW)
+
+/*
+ * The odd words are the low halves of the doublewords, the even words the
+ * high ones.  The helpers store the result in two pieces, and the next
+ * insn that reads it whole has to wait for both.
+ */
+static bool do_vmuluw(DisasContext *ctx, arg_VX *a, bool even,
+                      void (*gen_helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr))
+{
+    static const TCGOpcode vecop_list[] = { INDEX_op_shri_vec, 0 };
+    TCGv_vec va, vb;
+
+    if (!tcg_op_supported(INDEX_op_mulu32_vec, TCG_TYPE_V128, 0) ||
+        !tcg_can_emit_vecop_list(vecop_list, TCG_TYPE_V128, MO_64)) {
+        return do_vx_helper(ctx, a, gen_helper);
+    }
+    REQUIRE_VECTOR(ctx);
+
+    va = tcg_temp_new_vec(TCG_TYPE_V128);
+    vb = tcg_temp_new_vec(TCG_TYPE_V128);
+    tcg_gen_ld_vec(va, tcg_env, avr_full_offset(a->vra));
+    tcg_gen_ld_vec(vb, tcg_env, avr_full_offset(a->vrb));
+    if (even) {
+        const TCGOpcode *hold_list = tcg_swap_vecop_list(vecop_list);
+
+        tcg_gen_shri_vec(MO_64, va, va, 32);
+        tcg_gen_shri_vec(MO_64, vb, vb, 32);
+        tcg_swap_vecop_list(hold_list);
+    }
+    tcg_gen_mulu32_vec(va, va, vb);
+    tcg_gen_st_vec(va, tcg_env, avr_full_offset(a->vrt));
+    return true;
+}
+
+TRANS_FLAGS2(ISA207, VMULEUW, do_vmuluw, true, gen_helper_VMULEUW)
+TRANS_FLAGS2(ISA207, VMULOUW, do_vmuluw, false, gen_helper_VMULOUW)
 TRANS_FLAGS2(ISA310, VMULESD, do_vx_vmuleo, true , tcg_gen_muls2_i64)
 TRANS_FLAGS2(ISA310, VMULOSD, do_vx_vmuleo, false, tcg_gen_muls2_i64)
 TRANS_FLAGS2(ISA310, VMULEUD, do_vx_vmuleo, true , tcg_gen_mulu2_i64)
