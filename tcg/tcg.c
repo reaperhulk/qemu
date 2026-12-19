@@ -5061,7 +5061,8 @@ static bool mul_pair_pass(TCGContext *s)
         case INDEX_op_muluh:
             break;
         case INDEX_op_mulu2:
-            if (op->life & (DEAD_ARG << 0)) {
+            /* A dead low half may still have to be saved to env. */
+            if ((op->life & (DEAD_ARG << 0)) && !(op->life & (SYNC_ARG << 0))) {
                 break;
             }
             /* fall through */
