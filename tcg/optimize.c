@@ -2117,6 +2117,29 @@ static bool fold_extu(OptContext *ctx, TCGOp *op)
 }
 
 static bool fold_shift(OptContext *ctx, TCGOp *op);
+
+/* Shift or rotate each element by the same constant: use an immediate. */
+static bool fold_shift_vec(OptContext *ctx, TCGOp *op, TCGOpcode imm_opc)
+{
+    unsigned vece = TCGOP_VECE(op);
+
+    if (arg_is_const(op->args[2])) {
+        uint64_t val = arg_const_val(op->args[2]);
+        unsigned sh = extract64(val, 0, 8 << vece);
+
+        if (sh < (8 << vece) && dup_const(vece, sh) == val) {
+            if (sh == 0) {
+                return tcg_opt_gen_mov(ctx, op, op->args[0], op->args[1]);
+            }
+            if (tcg_can_emit_vec_op(imm_opc, ctx->type, vece) > 0) {
+                op->opc = imm_opc;
+                op->args[2] = sh;
+            }
+        }
+    }
+    return finish_folding(ctx, op);
+}
+
 static bool fold_lea(OptContext *ctx, TCGOp *op)
 {
     TCGArg sh = op->args[3];
@@ -2855,6 +2878,20 @@ static bool fold_sub_to_neg(OptContext *ctx, TCGOp *op)
 /* We cannot as yet do_constant_folding with vectors. */
 static bool fold_sub_vec(OptContext *ctx, TCGOp *op)
 {
+    /* Vector constants are 64 bits that repeat. */
+    if (arg_is_const(op->args[1]) && arg_is_const(op->args[2])) {
+        uint64_t t1 = arg_const_val(op->args[1]);
+        uint64_t t2 = arg_const_val(op->args[2]);
+        unsigned bits = 8 << TCGOP_VECE(op);
+        uint64_t r = 0;
+
+        for (unsigned i = 0; i < 64; i += bits) {
+            uint64_t e = extract64(t1, i, bits) - extract64(t2, i, bits);
+            r = deposit64(r, i, bits, e);
+        }
+        return tcg_opt_gen_movi(ctx, op, op->args[0], r);
+    }
+
     if (fold_xx_to_i(ctx, op, 0) ||
         fold_xi_to_x(ctx, op, 0) ||
         fold_sub_to_neg(ctx, op)) {
@@ -3359,6 +3396,18 @@ void tcg_optimize(TCGContext *s)
         case INDEX_op_shl:
         case INDEX_op_shr:
             done = fold_shift(&ctx, op);
+            break;
+        case INDEX_op_rotlv_vec:
+            done = fold_shift_vec(&ctx, op, INDEX_op_rotli_vec);
+            break;
+        case INDEX_op_sarv_vec:
+            done = fold_shift_vec(&ctx, op, INDEX_op_sari_vec);
+            break;
+        case INDEX_op_shlv_vec:
+            done = fold_shift_vec(&ctx, op, INDEX_op_shli_vec);
+            break;
+        case INDEX_op_shrv_vec:
+            done = fold_shift_vec(&ctx, op, INDEX_op_shri_vec);
             break;
         case INDEX_op_setcond:
             done = fold_setcond(&ctx, op);
