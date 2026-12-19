@@ -3890,6 +3890,15 @@ static bool op_lazy_globals(TCGContext *s, const TCGOp *op,
     return false;
 }
 
+/* The number of leading arguments of @op that are temps. */
+static int tcg_op_nr_temp_args(const TCGOp *op)
+{
+    if (op->opc == INDEX_op_call) {
+        return TCGOP_CALLO(op) + TCGOP_CALLI(op);
+    }
+    return tcg_op_defs[op->opc].nb_oargs + tcg_op_defs[op->opc].nb_iargs;
+}
+
 /*
  * Delete stores to env that a later store replaces before anything can read
  * them.  Vector guest registers live in env and not in TCG globals, so
@@ -4881,7 +4890,6 @@ static void set_temp_val_reg(TCGContext *s, TCGTemp *ts, TCGReg reg)
     if (ts->val_type == TEMP_VAL_REG) {
         TCGReg old = ts->reg;
         tcg_debug_assert(s->reg_to_temp[old] == ts);
-        s->reg_last_use[reg] = s->reg_use_clock;
         if (old == reg) {
             return;
         }
@@ -4889,7 +4897,6 @@ static void set_temp_val_reg(TCGContext *s, TCGTemp *ts, TCGReg reg)
     }
     tcg_debug_assert(s->reg_to_temp[reg] == NULL);
     s->reg_to_temp[reg] = ts;
-    s->reg_last_use[reg] = s->reg_use_clock;
     ts->val_type = TEMP_VAL_REG;
     ts->reg = reg;
 }
@@ -4992,8 +4999,24 @@ static void tcg_reg_free(TCGContext *s, TCGReg reg, TCGRegSet allocated_regs)
     }
 }
 
-/* Added to the age stamp of a value whose spill needs a store. */
-#define TCG_SPILL_STORE_COST (1u << 31)
+/* Distance to assume for a value that is only stored at the block end. */
+#define TCG_SPILL_DIST_GLOBAL   20
+/* A spill that needs a store counts as if the use were this much sooner. */
+#define TCG_SPILL_STORE_DIV     4
+
+/* How good it is to spill @ts: larger is better. */
+static uint32_t tcg_spill_score(TCGContext *s, TCGTemp *ts)
+{
+    bool clean = temp_readonly(ts) || ts->mem_coherent;
+    uint32_t dist;
+
+    if (ts->next_use == UINT32_MAX) {
+        return clean ? UINT32_MAX
+                     : TCG_SPILL_DIST_GLOBAL * TCG_SPILL_STORE_DIV;
+    }
+    dist = ts->next_use - s->op_pos + 1;
+    return clean ? dist * TCG_SPILL_STORE_DIV : dist;
+}
 
 /**
  * tcg_reg_alloc:
@@ -5044,43 +5067,29 @@ static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs,
         }
     }
 
-    /* We must spill something.  */
+    /*
+     * We must spill something.  Take the value that is needed last, but
+     * count one that must also be stored as needed sooner.
+     */
     for (j = f; j < 2; j++) {
-        TCGRegSet set = reg_ct[j];
+        TCGReg best = -1;
+        uint32_t best_score = 0;
 
-        if (tcg_regset_single(set)) {
-            /* One register in the set.  */
-            TCGReg reg = tcg_regset_first(set);
-            tcg_reg_free(s, reg, allocated_regs);
-            return reg;
-        } else {
-            /*
-             * Prefer a value that is also in memory, then the one that has
-             * gone unused the longest.
-             */
-            TCGReg best = -1;
-            uint32_t best_use = 0;
+        for (i = 0; i < n; i++) {
+            TCGReg reg = order[i];
 
-            for (i = 0; i < n; i++) {
-                TCGReg reg = order[i];
-                if (tcg_regset_test_reg(set, reg)) {
-                    TCGTemp *ts = s->reg_to_temp[reg];
-                    uint32_t use = ts->type >= TCG_TYPE_V64
-                                   ? s->reg_last_use[reg] : 0;
+            if (tcg_regset_test_reg(reg_ct[j], reg)) {
+                uint32_t score = tcg_spill_score(s, s->reg_to_temp[reg]);
 
-                    if (!temp_readonly(ts) && !ts->mem_coherent) {
-                        use += TCG_SPILL_STORE_COST;
-                    }
-                    if (best == -1 || use < best_use) {
-                        best = reg;
-                        best_use = use;
-                    }
+                if (best == -1 || score > best_score) {
+                    best = reg;
+                    best_score = score;
                 }
             }
-            if (best != -1) {
-                tcg_reg_free(s, best, allocated_regs);
-                return best;
-            }
+        }
+        if (best != -1) {
+            tcg_reg_free(s, best, allocated_regs);
+            return best;
         }
     }
 
@@ -5680,21 +5689,69 @@ static void tcg_reg_alloc_dup(TCGContext *s, const TCGOp *op)
     }
 }
 
-/* Mark the registers that hold @op's inputs as used now. */
-static void tcg_reg_note_uses(TCGContext *s, const TCGOp *op)
+/*
+ * For each argument of each op in turn, find the op that reads the same
+ * temp next, before anything writes it, within the basic block.
+ */
+static void tcg_find_next_uses(TCGContext *s)
 {
-    const TCGOpDef *def = &tcg_op_defs[op->opc];
+    const uint32_t none = UINT32_MAX;
+    size_t nargs = 0;
+    uint32_t pos = 0, *nu;
+    TCGOp *op;
 
-    s->reg_use_clock++;
-    if (op->opc == INDEX_op_call || op->opc == INDEX_op_insn_start) {
-        return;
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        nargs += tcg_op_nr_temp_args(op);
+        pos++;
     }
-    for (int i = def->nb_oargs; i < def->nb_oargs + def->nb_iargs; i++) {
-        TCGTemp *ts = arg_temp(op->args[i]);
-        if (ts->val_type == TEMP_VAL_REG) {
-            s->reg_last_use[ts->reg] = s->reg_use_clock;
+    for (int i = 0; i < s->nb_temps; i++) {
+        s->temps[i].next_use = none;
+    }
+    nu = tcg_malloc(nargs * sizeof(*nu));
+    s->next_uses = nu;
+    nu += nargs;
+
+    QTAILQ_FOREACH_REVERSE(op, &s->ops, link) {
+        int n = tcg_op_nr_temp_args(op);
+        int no = op->opc == INDEX_op_call ? TCGOP_CALLO(op)
+                                          : tcg_op_defs[op->opc].nb_oargs;
+
+        pos--;
+        if (op->opc == INDEX_op_set_label ||
+            (tcg_op_defs[op->opc].flags & TCG_OPF_BB_END)) {
+            for (int i = 0; i < s->nb_temps; i++) {
+                s->temps[i].next_use = none;
+            }
+        }
+        nu -= n;
+        for (int i = 0; i < n; i++) {
+            TCGTemp *ts = arg_temp(op->args[i]);
+            nu[i] = ts ? ts->next_use : none;
+        }
+        for (int i = 0; i < n; i++) {
+            TCGTemp *ts = arg_temp(op->args[i]);
+            if (ts) {
+                ts->next_use = i < no ? none : pos;
+            }
         }
     }
+    tcg_debug_assert(nu == s->next_uses);
+    s->op_pos = 0;
+}
+
+/* Update the next use of each temp that @op reads or writes. */
+static void tcg_reg_note_uses(TCGContext *s, const TCGOp *op)
+{
+    int n = tcg_op_nr_temp_args(op);
+
+    for (int i = 0; i < n; i++) {
+        TCGTemp *ts = arg_temp(op->args[i]);
+        if (ts) {
+            ts->next_use = s->next_uses[i];
+        }
+    }
+    s->next_uses += n;
+    s->op_pos++;
 }
 
 static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
@@ -7293,8 +7350,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 
     num_insns = -1;
     s->carry_live = false;
-    s->reg_use_clock = 0;
-    memset(s->reg_last_use, 0, sizeof(s->reg_last_use));
+    tcg_find_next_uses(s);
     s->setcond_cf_ptr = NULL;
     QTAILQ_FOREACH(op, &s->ops, link) {
         TCGOpcode opc = op->opc;

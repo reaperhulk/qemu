@@ -302,6 +302,9 @@ typedef struct TCGTemp {
        allocated separately.  */
     uintptr_t state;
     void *state_ptr;
+
+    /* During register allocation: index of the next op that reads this. */
+    uint32_t next_use;
 } TCGTemp;
 
 typedef TCGTemp *TCGTempPtr;
@@ -466,9 +469,9 @@ struct TCGContext {
     /* Tells which temporary holds a given register.
        It does not take into account fixed registers */
     TCGTemp *reg_to_temp[TCG_TARGET_NB_REGS];
-    /* When each register was last set or read, to choose what to spill. */
-    uint32_t reg_last_use[TCG_TARGET_NB_REGS];
-    uint32_t reg_use_clock;
+    /* For the spill choice: next use of each op argument, and position. */
+    uint32_t *next_uses;
+    uint32_t op_pos;
 
     uint16_t gen_insn_end_off[TCG_MAX_INSNS];
     uint64_t *gen_insn_data;
