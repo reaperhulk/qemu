@@ -4750,7 +4750,8 @@ static bool reuse_carry_pass(TCGContext *s)
             continue;
         }
         if (op->opc == INDEX_op_addco &&
-            arg_temp(op->args[1]) == ca && IS_DEAD_ARG(0)) {
+            arg_temp(op->args[1]) == ca &&
+            IS_DEAD_ARG(0) && !NEED_SYNC_ARG(0)) {
             TCGTemp *m1 = arg_temp(op->args[2]);
 
             if (m1->kind == TEMP_CONST &&
