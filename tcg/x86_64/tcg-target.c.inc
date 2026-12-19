@@ -240,6 +240,7 @@ static bool tcg_target_const_match(int64_t val, int ct,
 #define OPC_BSWAP	(0xc8 | P_EXT)
 #define OPC_CALL_Jz	(0xe8)
 #define OPC_CMOVCC      (0x40 | P_EXT)  /* ... plus condition code */
+#define OPC_CMPXCHG_EvGv (0xb1 | P_EXT)
 #define OPC_CMP_GvEv	(OPC_ARITH_GvEv | (ARITH_CMP << 3))
 #define OPC_DEC_r32	(0x48)
 #define OPC_IMUL_GvEv	(0xaf | P_EXT)
@@ -2445,6 +2446,39 @@ static void tgen_qemu_st2(TCGContext *s, TCGType type, TCGReg datalo,
 static const TCGOutOpQemuLdSt2 outop_qemu_st2 = {
     .base.static_constraint = C_O0_I3(L, L, L),
     .out = tgen_qemu_st2,
+};
+
+static void tgen_qemu_cmpxchg(TCGContext *s, TCGType type, TCGReg ret,
+                              TCGReg addr, TCGReg cmpv, TCGReg newv,
+                              MemOpIdx oi)
+{
+    TCGLabelQemuLdst *ldst;
+    HostAddress h;
+
+    tcg_debug_assert(ret == TCG_REG_EAX && cmpv == TCG_REG_EAX);
+
+    /*
+     * The address is aligned or the operation fails, so the helper for a
+     * store, which raises the same SIGBUS, will do for the slow path.
+     */
+    ldst = prepare_host_addr(s, &h, addr, oi, false);
+
+    tcg_out8(s, 0xf0); /* lock */
+    tcg_out_modrm_sib_offset(s, OPC_CMPXCHG_EvGv + h.seg +
+                             (type == TCG_TYPE_I64 ? P_REXW : 0),
+                             newv, h.base, h.index, 0, h.ofs);
+
+    if (ldst) {
+        ldst->type = type;
+        ldst->datalo_reg = newv;
+        ldst->datahi_reg = -1;
+        ldst->raddr = tcg_splitwx_to_rx(s->code_ptr);
+    }
+}
+
+static const TCGOutOpQemuCmpxchg outop_qemu_cmpxchg = {
+    .base.static_constraint = C_O1_I3(a, r, 0, r),
+    .out = tgen_qemu_cmpxchg,
 };
 
 /*
