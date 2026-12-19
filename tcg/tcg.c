@@ -4822,6 +4822,15 @@ static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs,
             tcg_reg_free(s, reg, allocated_regs);
             return reg;
         } else {
+            /* Prefer a register whose value is also in memory.  */
+            for (i = 0; i < n; i++) {
+                TCGReg reg = order[i];
+                if (tcg_regset_test_reg(set, reg) &&
+                    s->reg_to_temp[reg]->mem_coherent) {
+                    tcg_reg_free(s, reg, allocated_regs);
+                    return reg;
+                }
+            }
             for (i = 0; i < n; i++) {
                 TCGReg reg = order[i];
                 if (tcg_regset_test_reg(set, reg)) {
