@@ -3891,6 +3891,107 @@ static bool op_lazy_globals(TCGContext *s, const TCGOp *op,
 }
 
 /*
+ * Delete stores to env that a later store replaces before anything can read
+ * them.  Vector guest registers live in env and not in TCG globals, so
+ * without this each write of a scratch register costs a store.
+ */
+static void dead_store_pass(TCGContext *s)
+{
+    struct { intptr_t lo, hi; } dead[16];
+    unsigned nb = 0, next = 0;
+    TCGArg env = tcgv_ptr_arg(tcg_env);
+    TCGOp *op, *prev;
+
+    QTAILQ_FOREACH_REVERSE_SAFE(op, &s->ops, link, prev) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+        TCGType type = TCGOP_TYPE(op);
+        intptr_t lo, hi;
+        bool is_store = false;
+        unsigned i;
+
+        switch (op->opc) {
+        case INDEX_op_insn_start:
+        case INDEX_op_discard:
+            continue;
+        case INDEX_op_st:
+        case INDEX_op_st_vec:
+            is_store = true;
+            /* fall through */
+        case INDEX_op_ld:
+        case INDEX_op_ld_vec:
+            hi = tcg_type_size(type);
+            break;
+        case INDEX_op_st8:
+            is_store = true;
+            /* fall through */
+        case INDEX_op_ld8u:
+        case INDEX_op_ld8s:
+            hi = 1;
+            break;
+        case INDEX_op_st16:
+            is_store = true;
+            /* fall through */
+        case INDEX_op_ld16u:
+        case INDEX_op_ld16s:
+            hi = 2;
+            break;
+        case INDEX_op_st32:
+            is_store = true;
+            /* fall through */
+        case INDEX_op_ld32u:
+        case INDEX_op_ld32s:
+            hi = 4;
+            break;
+        case INDEX_op_dupm_vec:
+            hi = 1 << TCGOP_VECE(op);
+            break;
+        default:
+            /* Calls, guest accesses and the end of a block see all of env. */
+            if (op->opc == INDEX_op_call ||
+                op->opc == INDEX_op_plugin_cb ||
+                op->opc == INDEX_op_plugin_mem_cb ||
+                (def->flags & (TCG_OPF_SIDE_EFFECTS | TCG_OPF_BB_END |
+                               TCG_OPF_BB_EXIT | TCG_OPF_COND_BRANCH))) {
+                nb = next = 0;
+            }
+            continue;
+        }
+
+        if (op->args[1] != env) {
+            /* The address may still be within env. */
+            if (!is_store) {
+                nb = next = 0;
+            }
+            continue;
+        }
+        lo = op->args[2];
+        hi += lo;
+
+        if (!is_store) {
+            for (i = 0; i < nb; i++) {
+                if (lo < dead[i].hi && dead[i].lo < hi) {
+                    dead[i].lo = dead[i].hi = 0;
+                }
+            }
+            continue;
+        }
+        for (i = 0; i < nb; i++) {
+            if (dead[i].lo <= lo && hi <= dead[i].hi) {
+                break;
+            }
+        }
+        if (i < nb) {
+            tcg_op_remove(s, op);
+        } else {
+            i = next++ % ARRAY_SIZE(dead);
+            nb = MIN(next, ARRAY_SIZE(dead));
+            dead[i].lo = lo;
+            dead[i].hi = hi;
+        }
+    }
+}
+
+/*
  * Fold "add tmp, base, const; qemu_ld/st val, tmp" into an access at
  * base + const, where the backend can encode that.  The offset is kept in
  * the high half of the MemOpIdx argument.  If nothing else uses @tmp,
@@ -7113,6 +7214,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 
     tcg_optimize(s);
 
+    dead_store_pass(s);
     fold_ldst_offset_pass(s);
     reachable_code_pass(s);
     liveness_pass_0(s);
