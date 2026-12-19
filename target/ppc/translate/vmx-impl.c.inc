@@ -2432,7 +2432,57 @@ TRANS_FLAGS2(ISA207, VADDEUQM, do_va_helper, gen_helper_VADDEUQM)
 TRANS_FLAGS2(ISA207, VSUBEUQM, do_va_helper, gen_helper_VSUBEUQM)
 TRANS_FLAGS2(ISA207, VSUBECUQ, do_va_helper, gen_helper_VSUBECUQ)
 
-TRANS_FLAGS(ALTIVEC, VPERM, do_va_helper, gen_helper_VPERM)
+/*
+ * Byte i of T is byte C[i] & 31 of A || B.  In big-endian numbering that is
+ * byte ~C[i] & 15 of one of the two host vectors.
+ */
+static void gen_vperm_vec(int t, int a, int b, int c)
+{
+    TCGv_vec ctl = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec idx = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec va = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec low = tcg_constant_vec(TCG_TYPE_V128, MO_8, 0xf);
+
+    tcg_gen_ld_vec(ctl, tcg_env, avr_full_offset(c));
+    tcg_gen_ld_vec(va, tcg_env, avr_full_offset(a));
+    if (HOST_BIG_ENDIAN) {
+        tcg_gen_and_vec(MO_8, idx, ctl, low);
+    } else {
+        tcg_gen_andc_vec(MO_8, idx, low, ctl);
+    }
+    if (a == b) {
+        tcg_gen_shufb_vec(va, va, idx);
+    } else {
+        TCGv_vec vb = tcg_temp_new_vec(TCG_TYPE_V128);
+
+        tcg_gen_ld_vec(vb, tcg_env, avr_full_offset(b));
+        tcg_gen_shufb_vec(va, va, idx);
+        tcg_gen_shufb_vec(vb, vb, idx);
+        /* Bit 4 selects B; as the sign bit it can drive the select. */
+        tcg_gen_shli_vec(MO_16, ctl, ctl, 3);
+        tcg_gen_cmpsel_vec(TCG_COND_LT, MO_8, va, ctl,
+                           tcg_constant_vec(TCG_TYPE_V128, MO_8, 0), vb, va);
+    }
+    tcg_gen_st_vec(va, tcg_env, avr_full_offset(t));
+}
+
+static bool trans_VPERM(DisasContext *ctx, arg_VA *a)
+{
+    static const TCGOpcode vecop_list[] = {
+        INDEX_op_shli_vec, INDEX_op_cmpsel_vec, 0
+    };
+
+    REQUIRE_INSNS_FLAGS(ctx, ALTIVEC);
+    if (!tcg_op_supported(INDEX_op_shufb_vec, TCG_TYPE_V128, 0)) {
+        return do_va_helper(ctx, a, gen_helper_VPERM);
+    }
+    REQUIRE_VECTOR(ctx);
+    tcg_swap_vecop_list(vecop_list);
+    gen_vperm_vec(a->vrt, a->vra, a->vrb, a->rc);
+    tcg_swap_vecop_list(NULL);
+    return true;
+}
+
 TRANS_FLAGS2(ISA300, VPERMR, do_va_helper, gen_helper_VPERMR)
 
 static void gen_vmladduhm_vec(unsigned vece, TCGv_vec t, TCGv_vec a, TCGv_vec b,
