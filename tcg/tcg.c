@@ -4190,12 +4190,14 @@ static void extract_from_shifts_pass(TCGContext *s)
     QTAILQ_FOREACH(op, &s->ops, link) {
         TCGOp *shl = op;
         TCGType type = TCGOP_TYPE(op);
-        unsigned b, c, w = tcg_type_size(type) * 8;
+        unsigned b, c, w;
 
         if (op->opc != INDEX_op_shr ||
             arg_temp(op->args[2])->kind != TEMP_CONST) {
             continue;
         }
+        /* Not before the check: other ops may not have a type. */
+        w = tcg_type_size(type) * 8;
         for (int i = 0; i < 8; i++) {
             const TCGOpDef *def;
             bool writes = false;
