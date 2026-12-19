@@ -33,6 +33,7 @@ tests += {
   '../ppc64/vector.c': {'cc_feat': 'power10', 'qemu_args': ['-cpu', 'POWER10']},
   '../ppc64/vsldoi-vshasigma.c': {'cc_feat': 'power8'},
   '../ppc64/vsx_f2i_nan.c': {'cc_feat': 'power8'},
+  '../ppc64/vsx_load.c': {'cc_feat': 'power8'},
   '../ppc64/xxspltw.c': {},
   '../multiarch/sha512.c': {
     'exe_name': 'sha512-vector',
