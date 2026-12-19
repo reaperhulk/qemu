@@ -2055,7 +2055,6 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
  * alignment check of prepare_host_addr, so without one the operation is
  * inline code, and the register allocator need not treat it as a call.
  */
-#define TCG_TARGET_HAS_QEMU_LDST_MAY_CALL
 static bool tcg_target_qemu_ldst_may_call(TCGContext *s, MemOp opc)
 {
     if (tcg_use_softmmu) {
@@ -2078,9 +2077,12 @@ static bool tcg_target_qemu_ldst_ofs_ok(int64_t ofs)
 }
 
 /*
- * Whether a guest access that faults leaves every host register with its
- * value from before the operation.  Not so for a 16-byte access in two
- * halves, or a byte-swapped load that first clears its destination.
+ * Whether the access is the first insn, and the only one that can fault, of
+ * a guest load or store.  Every host register then has its value from before
+ * the operation when it faults.  Not so for a 16-byte access in two halves,
+ * or a byte-swapped load that first clears its destination.  An access that
+ * is said to comply and does not is caught when it faults, by
+ * tcg_restore_lazy_globals().
  */
 static bool tcg_target_qemu_ldst_fault_keeps_regs(MemOp opc)
 {
