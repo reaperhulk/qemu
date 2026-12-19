@@ -58,7 +58,7 @@ TRANS_FLAGS2(ISA207, LXSSPX, do_lxs, gen_qemu_ld32fs);
 
 static bool trans_LXVD2X(DisasContext *ctx, arg_LXVD2X *a)
 {
-    TCGv EA;
+    TCGv EA, EA2;
     TCGv_i64 t0, t1;
 
     REQUIRE_INSNS_FLAGS2(ctx, VSX);
@@ -69,8 +69,10 @@ static bool trans_LXVD2X(DisasContext *ctx, arg_LXVD2X *a)
     gen_set_access_type(ctx, ACCESS_INT);
     EA = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
     gen_qemu_ld64_i64(ctx, t0, EA);
-    tcg_gen_addi_tl(EA, EA, 8);
-    gen_qemu_ld64_i64(ctx, t1, EA);
+    /* With EA intact, TCG can fold the 8 into the address of the load. */
+    EA2 = tcg_temp_new();
+    tcg_gen_addi_tl(EA2, EA, 8);
+    gen_qemu_ld64_i64(ctx, t1, EA2);
     set_cpu_vsr_pair(a->rt, t0, t1);
     return true;
 }
