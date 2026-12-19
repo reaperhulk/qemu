@@ -699,6 +699,32 @@ void tcg_gen_nonatomic_cmpxchg_chk(TCGType val_type, TCGTemp *retv,
     tcg_gen_nonatomic_cmpxchg_int(val_type, retv, addr, cmpv, newv, idx, memop);
 }
 
+/*
+ * Emit the operation inline if the host can.  Not for plugins, which get
+ * their callbacks from the helper, nor for an address that is not known to
+ * be aligned, which the helper may have to pass to cpu_loop_exit_atomic().
+ */
+static bool gen_inline_cmpxchg(TCGType type, TCGTemp *retv, TCGv_i64 addr,
+                               TCGTemp *cmpv, TCGTemp *newv, MemOpIdx oi)
+{
+    MemOp memop = get_memop(oi);
+
+    if (!tcg_op_supported(INDEX_op_qemu_cmpxchg, type, 0) ||
+        memop_size(memop) != tcg_type_size(type) ||
+        (memop & MO_BSWAP) ||
+        memop_alignment_bits(memop) < (memop & MO_SIZE)) {
+        return false;
+    }
+#ifdef CONFIG_PLUGIN
+    if (tcg_ctx->plugin_insn) {
+        return false;
+    }
+#endif
+    tcg_gen_op5(INDEX_op_qemu_cmpxchg, type, temp_arg(retv),
+                tcgv_i64_arg(addr), temp_arg(cmpv), temp_arg(newv), oi);
+    return true;
+}
+
 static void tcg_gen_atomic_cmpxchg_int(TCGType type, TCGTemp *retv,
                                        TCGTemp *addr, TCGTemp *cmpv,
                                        TCGTemp *newv, unsigned idx,
@@ -728,8 +754,10 @@ static void tcg_gen_atomic_cmpxchg_int(TCGType type, TCGTemp *retv,
                ? gen_helper_atomic_cmpxchgq_le
                : gen_helper_atomic_cmpxchgq_be);
 
-        gen(temp_tcgv_i64(retv), tcg_env, a64, temp_tcgv_i64(cmpv),
-            temp_tcgv_i64(newv), tcg_constant_i32(oi));
+        if (!gen_inline_cmpxchg(type, retv, a64, cmpv, newv, oi)) {
+            gen(temp_tcgv_i64(retv), tcg_env, a64, temp_tcgv_i64(cmpv),
+                temp_tcgv_i64(newv), tcg_constant_i32(oi));
+        }
     } else {
         static gen_atomic_cx_i32 const table_cmpxchg[(MO_SIZE | MO_BSWAP) + 1] = {
             [MO_8] = gen_helper_atomic_cmpxchgb,
@@ -764,8 +792,10 @@ static void tcg_gen_atomic_cmpxchg_int(TCGType type, TCGTemp *retv,
         gen = table_cmpxchg[memop & (MO_SIZE | MO_BSWAP)];
         tcg_debug_assert(gen != NULL);
 
-        gen(temp_tcgv_i32(retv), tcg_env, a64, temp_tcgv_i32(cmpv),
-            temp_tcgv_i32(newv), tcg_constant_i32(oi));
+        if (!gen_inline_cmpxchg(TCG_TYPE_I32, retv, a64, cmpv, newv, oi)) {
+            gen(temp_tcgv_i32(retv), tcg_env, a64, temp_tcgv_i32(cmpv),
+                temp_tcgv_i32(newv), tcg_constant_i32(oi));
+        }
 
         if (memop & MO_SIGN) {
             tcg_gen_ext(TCG_TYPE_I32, retv, retv, memop);
