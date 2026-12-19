@@ -796,6 +796,12 @@ specifies the length of the element (if applicable) in log2 8-bit units.
 
      - | Duplicate the low N bits of *r1* into TYPE/VECE copies across *v0*.
 
+   * - pair_vec *v0*, *r1*, *r2*
+
+     - | For TCG_TYPE_V128 only, set *v0* from two 64-bit integers:
+       | *r1* is the low half and *r2* the high half.
+       | Optional: see ``TCG_TARGET_HAS_pair_vec``.
+
    * - dupi_vec *v0*, *c*
 
      - | Similarly, for a constant.

@@ -3936,6 +3936,10 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
         tcg_out8(s, sub);
         break;
 
+    case INDEX_op_pair_vec:
+        tcg_out_pair_to_vec(s, TCG_TYPE_I64, a0, a1, a2);
+        break;
+
     case INDEX_op_x86_psrldq_vec:
         tcg_out_vex_modrm(s, OPC_GRP14, 3, a0, a1);
         tcg_out8(s, a2);
@@ -3958,6 +3962,9 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
 
     case INDEX_op_st_vec:
         return C_O0_I2(x, r);
+
+    case INDEX_op_pair_vec:
+        return C_O1_I2(x, r, r);
 
     case INDEX_op_add_vec:
     case INDEX_op_sub_vec:
