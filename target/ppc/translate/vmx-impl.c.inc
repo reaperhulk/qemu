@@ -2652,23 +2652,125 @@ GEN_VXFORM_DUAL(vcipher, PPC_NONE, PPC2_ISA207,
 GEN_VXFORM_DUAL(vncipher, PPC_NONE, PPC2_ISA207,
                 vncipherlast, PPC_NONE, PPC2_ISA207)
 
-#define VSHASIGMA(op)                         \
-static void gen_##op(DisasContext *ctx)       \
-{                                             \
-    TCGv_ptr ra, rd;                          \
-    TCGv_i32 st_six;                          \
-    if (unlikely(!ctx->altivec_enabled)) {    \
-        gen_exception(ctx, POWERPC_EXCP_VPU); \
-        return;                               \
-    }                                         \
-    ra = gen_avr_ptr(rA(ctx->opcode));        \
-    rd = gen_avr_ptr(rD(ctx->opcode));        \
-    st_six = tcg_constant_i32(rB(ctx->opcode));  \
-    gen_helper_##op(rd, ra, st_six);          \
+/*
+ * vshasigma[wd] with all bits of SIX equal (every element computes the
+ * same function) is expanded inline; C selects the function:
+ * bit 1 is ST, bit 0 is the common value of the SIX bits.
+ */
+static const int vshasigmaw_rot[4][3] = {
+    { 7, 18, 3 }, { 17, 19, 10 }, { 2, 13, 22 }, { 6, 11, 25 },
+};
+static const int vshasigmad_rot[4][3] = {
+    { 1, 8, 7 }, { 19, 61, 6 }, { 28, 34, 39 }, { 14, 18, 41 },
+};
+
+static void gen_vshasigmaw_i32(TCGv_i32 d, TCGv_i32 a, int32_t c)
+{
+    const int *r = vshasigmaw_rot[c];
+    TCGv_i32 t = tcg_temp_new_i32();
+
+    tcg_gen_rotri_i32(t, a, r[0]);
+    tcg_gen_rotri_i32(d, a, r[1]);
+    tcg_gen_xor_i32(t, t, d);
+    if (c & 2) {
+        tcg_gen_rotri_i32(d, a, r[2]);
+    } else {
+        tcg_gen_shri_i32(d, a, r[2]);
+    }
+    tcg_gen_xor_i32(d, t, d);
 }
 
-VSHASIGMA(vshasigmaw)
-VSHASIGMA(vshasigmad)
+static void gen_vshasigmad_i64(TCGv_i64 d, TCGv_i64 a, int64_t c)
+{
+    const int *r = vshasigmad_rot[c];
+    TCGv_i64 t = tcg_temp_new_i64();
+
+    tcg_gen_rotri_i64(t, a, r[0]);
+    tcg_gen_rotri_i64(d, a, r[1]);
+    tcg_gen_xor_i64(t, t, d);
+    if (c & 2) {
+        tcg_gen_rotri_i64(d, a, r[2]);
+    } else {
+        tcg_gen_shri_i64(d, a, r[2]);
+    }
+    tcg_gen_xor_i64(d, t, d);
+}
+
+static void gen_vshasigma_vec(unsigned vece, TCGv_vec d, TCGv_vec a,
+                              int64_t c)
+{
+    const int *r = vece == MO_32 ? vshasigmaw_rot[c] : vshasigmad_rot[c];
+    int bits = 8 << vece;
+    TCGv_vec t = tcg_temp_new_vec_matching(d);
+
+    tcg_gen_rotli_vec(vece, t, a, bits - r[0]);
+    tcg_gen_rotli_vec(vece, d, a, bits - r[1]);
+    tcg_gen_xor_vec(vece, t, t, d);
+    if (c & 2) {
+        tcg_gen_rotli_vec(vece, d, a, bits - r[2]);
+    } else {
+        tcg_gen_shri_vec(vece, d, a, r[2]);
+    }
+    tcg_gen_xor_vec(vece, d, t, d);
+}
+
+static void gen_vshasigma(DisasContext *ctx, unsigned vece)
+{
+    static const TCGOpcode vecop_list[] = {
+        INDEX_op_rotli_vec, INDEX_op_shri_vec, 0
+    };
+    static const GVecGen2i ops[2] = {
+        {
+            .fni4 = gen_vshasigmaw_i32,
+            .fniv = gen_vshasigma_vec,
+            .opt_opc = vecop_list,
+            .vece = MO_32
+        },
+        {
+            .fni8 = gen_vshasigmad_i64,
+            .fniv = gen_vshasigma_vec,
+            .opt_opc = vecop_list,
+            .vece = MO_64
+        },
+    };
+    int st_six = rB(ctx->opcode);
+    int st = (st_six & 0x10) != 0;
+    int six = st_six & 0xf;
+    /* vshasigmad uses only SIX bits 0 and 2. */
+    int six_mask = vece == MO_32 ? 0xf : 0xa;
+
+    if (unlikely(!ctx->altivec_enabled)) {
+        gen_exception(ctx, POWERPC_EXCP_VPU);
+        return;
+    }
+
+    if ((six & six_mask) == 0 || (six & six_mask) == six_mask) {
+        tcg_gen_gvec_2i(avr_full_offset(rD(ctx->opcode)),
+                        avr_full_offset(rA(ctx->opcode)), 16, 16,
+                        st * 2 + ((six & six_mask) != 0),
+                        &ops[vece - MO_32]);
+    } else {
+        TCGv_ptr ra = gen_avr_ptr(rA(ctx->opcode));
+        TCGv_ptr rd = gen_avr_ptr(rD(ctx->opcode));
+        TCGv_i32 c = tcg_constant_i32(st_six);
+
+        if (vece == MO_32) {
+            gen_helper_vshasigmaw(rd, ra, c);
+        } else {
+            gen_helper_vshasigmad(rd, ra, c);
+        }
+    }
+}
+
+static void gen_vshasigmaw(DisasContext *ctx)
+{
+    gen_vshasigma(ctx, MO_32);
+}
+
+static void gen_vshasigmad(DisasContext *ctx)
+{
+    gen_vshasigma(ctx, MO_64);
+}
 
 GEN_VXFORM3(vpermxor, 22, 0xFF)
 GEN_VXFORM_DUAL(vsldoi, PPC_ALTIVEC, PPC_NONE,
