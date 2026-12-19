@@ -35,22 +35,7 @@ static const ppc_vsr_t vsr_high_mask = { .VsrD(0) = -1 };
  */
 static void set_cpu_vsr_pair(int n, TCGv_i64 high, TCGv_i64 low)
 {
-    if (high == low) {
-        tcg_gen_gvec_dup_i64(MO_64, vsr_full_offset(n), 16, 16, high);
-    } else if (tcg_can_emit_vec_op(INDEX_op_and_vec, TCG_TYPE_V128, MO_64)) {
-        TCGv_vec h = tcg_temp_new_vec(TCG_TYPE_V128);
-        TCGv_vec l = tcg_temp_new_vec(TCG_TYPE_V128);
-        TCGv_vec m = tcg_temp_new_vec(TCG_TYPE_V128);
-
-        tcg_gen_dup_i64_vec(MO_64, h, high);
-        tcg_gen_dup_i64_vec(MO_64, l, low);
-        tcg_gen_ld_vec(m, tcg_constant_ptr(&vsr_high_mask), 0);
-        tcg_gen_bitsel_vec(MO_64, h, m, h, l);
-        tcg_gen_st_vec(h, tcg_env, vsr_full_offset(n));
-    } else {
-        tcg_gen_st_i64(high, tcg_env, vsr64_offset(n, true));
-        tcg_gen_st_i64(low, tcg_env, vsr64_offset(n, false));
-    }
+    tcg_gen_gvec_pair_i64(vsr_full_offset(n), low, high);
 }
 
 /*
