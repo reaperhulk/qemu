@@ -12,6 +12,7 @@ tests += {
   'test-carry-chain.c': {},
   'test-div.c': {},
   'test-fault-regs.c': {},
+  'test-low-half.c': {},
   'test-shift-extract.c': {},
   'test-xor-rotate.c': {},
   'test-fcvtmod.c': {
