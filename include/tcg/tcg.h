@@ -449,6 +449,9 @@ struct TCGContext {
     /* Tells which temporary holds a given register.
        It does not take into account fixed registers */
     TCGTemp *reg_to_temp[TCG_TARGET_NB_REGS];
+    /* When each register was last set or read, to choose what to spill. */
+    uint32_t reg_last_use[TCG_TARGET_NB_REGS];
+    uint32_t reg_use_clock;
 
     uint16_t gen_insn_end_off[TCG_MAX_INSNS];
     uint64_t *gen_insn_data;
