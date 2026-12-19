@@ -165,6 +165,19 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 bool translator_use_goto_tb(DisasContextBase *db, vaddr dest);
 
 /**
+ * translator_lookup_and_goto_ptr_same_state
+ * @db: Disassembly context
+ * @pc: the next guest pc, already stored in env
+ *
+ * Like tcg_gen_lookup_and_goto_ptr(), for a TB exit where everything that
+ * get_tb_cpu_state() derives from env, other than the pc, is the same as on
+ * entry to this TB.  In user-only mode the jump cache can then be probed by
+ * generated code, with this TB's own flags as constants.
+ */
+void translator_lookup_and_goto_ptr_same_state(DisasContextBase *db,
+                                               TCGv_i64 pc);
+
+/**
  * translator_io_start
  * @db: Disassembly context
  *
