@@ -234,6 +234,16 @@ void tcg_gen_dup_i64_vec(unsigned vece, TCGv_vec r, TCGv_i64 a)
     vec_gen_2(INDEX_op_dup_vec, type, vece, ri, ai);
 }
 
+void tcg_gen_pair_i64_vec(TCGv_vec r, TCGv_i64 lo, TCGv_i64 hi)
+{
+    TCGArg ri = tcgv_vec_arg(r);
+    TCGType type = arg_temp(ri)->base_type;
+
+    tcg_debug_assert(tcg_op_supported(INDEX_op_pair_vec, type, 0));
+    vec_gen_3(INDEX_op_pair_vec, type, MO_64, ri,
+              tcgv_i64_arg(lo), tcgv_i64_arg(hi));
+}
+
 void tcg_gen_dup_i32_vec(unsigned vece, TCGv_vec r, TCGv_i32 a)
 {
     TCGArg ri = tcgv_vec_arg(r);
