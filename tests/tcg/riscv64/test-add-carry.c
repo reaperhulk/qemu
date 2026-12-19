@@ -91,6 +91,10 @@ static void test(uint64_t a0, uint64_t b0, uint64_t x0)
     RUN("addi %[d],%[a],9; sltiu %[e],%[d],9", a0 + 9, carry(a0, 9));
     RUN("addi %[d],%[a],1; seqz %[e],%[d]", a0 + 1, carry(a0, 1));
 
+    /* The carry minus one, whose register is not used again in the block. */
+    RUN("add %[d],%[a],%[b]; sltu %[e],%[d],%[a]; addi %[d],%[e],-1;"
+        "sltu %[e],%[d],%[e]; j 1f; 1:", c - 1, c);
+
     /* A branch between them. */
     RUN("add %[d],%[a],%[b]; beqz %[x],1f; add %[d],%[d],%[x]; 1:"
         "sltu %[e],%[d],%[a]", t, ltu(t, a0));
