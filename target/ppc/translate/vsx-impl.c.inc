@@ -45,6 +45,7 @@ static bool do_lxs(DisasContext *ctx, arg_X *a,
     EA = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
     op(ctx, t0, EA);
     set_cpu_vsr(a->rt, t0, true);
+    ctx->vsr_half_written |= BIT_ULL(a->rt);
     /* NOTE: cpu_vsrl is undefined */
     return true;
 }
@@ -445,6 +446,7 @@ static void gen_mtvsrwa(DisasContext *ctx)
     tcg_gen_extu_tl_i64(tmp, cpu_gpr[rA(ctx->opcode)]);
     tcg_gen_ext32s_i64(xsh, tmp);
     set_cpu_vsr(xT(ctx->opcode), xsh, true);
+    ctx->vsr_half_written |= BIT_ULL(xT(ctx->opcode));
 }
 
 static void gen_mtvsrwz(DisasContext *ctx)
@@ -465,6 +467,7 @@ static void gen_mtvsrwz(DisasContext *ctx)
     tcg_gen_extu_tl_i64(tmp, cpu_gpr[rA(ctx->opcode)]);
     tcg_gen_ext32u_i64(xsh, tmp);
     set_cpu_vsr(xT(ctx->opcode), xsh, true);
+    ctx->vsr_half_written |= BIT_ULL(xT(ctx->opcode));
 }
 
 #if defined(TARGET_PPC64)
@@ -504,6 +507,7 @@ static void gen_mtvsrd(DisasContext *ctx)
     t0 = tcg_temp_new_i64();
     tcg_gen_mov_i64(t0, cpu_gpr[rA(ctx->opcode)]);
     set_cpu_vsr(xT(ctx->opcode), t0, true);
+    ctx->vsr_half_written |= BIT_ULL(xT(ctx->opcode));
 }
 
 static void gen_mfvsrld(DisasContext *ctx)
@@ -1299,7 +1303,7 @@ static bool trans_XXPERMDI(DisasContext *ctx, arg_XX3_dm *a)
     REQUIRE_INSNS_FLAGS2(ctx, VSX);
     REQUIRE_VSX(ctx);
 
-    gen_vsr_merge_dw(a->xt, a->xa, (a->dm & 2) == 0,
+    gen_vsr_merge_dw(ctx, a->xt, a->xa, (a->dm & 2) == 0,
                      a->xb, (a->dm & 1) == 0);
     return true;
 }
