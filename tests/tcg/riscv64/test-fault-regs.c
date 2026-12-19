@@ -20,7 +20,7 @@
 #define NREG 24
 #define STEPS 240
 
-/* The registers changed, in order; t6 holds the faulting address. */
+/* The registers changed, in order; t6 holds the faulting address less 24. */
 static const uint8_t regno[NREG] = {
     5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 28,
     29, 30, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26,
@@ -84,13 +84,13 @@ static void handler(int sig, siginfo_t *info, void *puc)
     ".elseif ((\\j) %% 5) == 2\n mv \\d, \\a\n" \
     ".elseif ((\\j) %% 5) == 3\n xor \\d, \\d, \\a\n" \
     ".else\n addw \\d, \\d, \\a\n.endif\n" \
-    ".if ((\\j) %% 7) == 0\n sd \\d, 0(t6)\n" \
-    ".elseif ((\\j) %% 7) == 1\n ld \\d, 0(t6)\n" \
-    ".elseif ((\\j) %% 7) == 2\n lw \\a, 0(t6)\n" \
-    ".elseif ((\\j) %% 7) == 3\n sb \\a, 0(t6)\n" \
-    ".elseif ((\\j) %% 7) == 4\n fld ft0, 0(t6)\n" \
-    ".elseif ((\\j) %% 7) == 5\n lbu \\d, 0(t6)\n" \
-    ".else\n lhu \\a, 0(t6)\n.endif\n" \
+    ".if ((\\j) %% 7) == 0\n sd \\d, 24(t6)\n" \
+    ".elseif ((\\j) %% 7) == 1\n ld \\d, 24(t6)\n" \
+    ".elseif ((\\j) %% 7) == 2\n lw \\a, 24(t6)\n" \
+    ".elseif ((\\j) %% 7) == 3\n sb \\a, 24(t6)\n" \
+    ".elseif ((\\j) %% 7) == 4\n fld ft0, 24(t6)\n" \
+    ".elseif ((\\j) %% 7) == 5\n lbu \\d, 24(t6)\n" \
+    ".else\n lhu \\a, 24(t6)\n.endif\n" \
     ".endm\n"
 
 static void __attribute__((noinline)) run(uint64_t *regs, uint64_t addr)
@@ -144,7 +144,7 @@ int main(void)
             regs[i] = model[i] = 0x123456789abcdef1ull * (i + 1 + round);
         }
         step = 0;
-        run(regs, bad);
+        run(regs, bad - 24);
         if (step != STEPS) {
             printf("%d steps, expected %d\n", step, STEPS);
             failures++;

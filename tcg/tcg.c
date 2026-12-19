@@ -2946,9 +2946,14 @@ void tcg_dump_ops(TCGContext *s, FILE *f, bool have_prefs)
             case INDEX_op_qemu_st2:
                 {
                     const char *s_al, *s_tlb, *s_op, *s_at;
+                    int32_t ofs = (uint64_t)op->args[k] >> 32;
                     MemOpIdx oi = op->args[k++];
                     MemOp mop = get_memop(oi);
                     unsigned ix = get_mmuidx(oi);
+
+                    if (ofs) {
+                        col += ne_fprintf(f, ",%+d", ofs);
+                    }
 
                     s_tlb = mop & MO_ALIGN_TLB_ONLY ? "tlb+" : "";
                     s_al = alignment_name[(mop & MO_AMASK) >> MO_ASHIFT];
@@ -3877,6 +3882,45 @@ static bool op_lazy_globals(TCGContext *s, const TCGOp *op,
     }
 #endif
     return false;
+}
+
+/*
+ * Fold "add tmp, base, const; qemu_ld/st val, tmp" into an access at
+ * base + const, where the backend can encode that.  The offset is kept in
+ * the high half of the MemOpIdx argument.  If nothing else uses @tmp,
+ * liveness then deletes the add.
+ */
+static void fold_ldst_offset_pass(TCGContext *s)
+{
+#ifdef TCG_TARGET_HAS_QEMU_LDST_MAY_CALL
+    TCGOp *op;
+
+    if (tcg_use_softmmu || s->addr_type != TCG_TYPE_I64) {
+        return;
+    }
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+        int a = def->nb_oargs + def->nb_iargs - 1;
+        TCGOp *prev;
+        TCGTemp *ofs;
+
+        if (op->opc != INDEX_op_qemu_ld && op->opc != INDEX_op_qemu_st) {
+            continue;
+        }
+        prev = QTAILQ_PREV(op, link);
+        if (!prev || prev->opc != INDEX_op_add ||
+            TCGOP_TYPE(prev) != TCG_TYPE_I64 ||
+            prev->args[0] != op->args[a] || prev->args[1] == op->args[a]) {
+            continue;
+        }
+        ofs = arg_temp(prev->args[2]);
+        if (ofs->kind == TEMP_CONST && !op_call_clobber(s, op, def) &&
+            tcg_target_qemu_ldst_ofs_ok(ofs->val)) {
+            op->args[a] = prev->args[1];
+            op->args[a + 1] = deposit64(op->args[a + 1], 32, 32, ofs->val);
+        }
+    }
+#endif
 }
 
 /*
@@ -5949,6 +5993,8 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
             const TCGOutOpQemuLdSt *out =
                 container_of(all_outop[op->opc], TCGOutOpQemuLdSt, base);
 
+            /* See fold_ldst_offset_pass. */
+            s->qemu_ldst_ofs = sextract64(new_args[2], 32, 32);
             out->out(s, type, new_args[0], new_args[1], new_args[2]);
         }
         break;
@@ -5959,6 +6005,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
             const TCGOutOpQemuLdSt2 *out =
                 container_of(all_outop[op->opc], TCGOutOpQemuLdSt2, base);
 
+            s->qemu_ldst_ofs = 0;
             out->out(s, type, new_args[0], new_args[1],
                      new_args[2], new_args[3]);
         }
@@ -6853,6 +6900,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 
     tcg_optimize(s);
 
+    fold_ldst_offset_pass(s);
     reachable_code_pass(s);
     liveness_pass_0(s);
     liveness_pass_1(s);
