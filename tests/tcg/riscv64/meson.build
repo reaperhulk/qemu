@@ -15,6 +15,10 @@ tests += {
     'cflags': ['-march=rv64imafdc'],
     'qemu_args': ['-cpu', 'rva23u64'],
   },
+  'test-jump-state.c': {
+    'cflags': ['-pthread'],
+    'qemu_args': ['-cpu', 'rva23u64'],
+  },
   'test-rotate-fuse.c': {},
   'test-noc.S': {
     'cflags': ['-nostdlib'],

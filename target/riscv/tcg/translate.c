@@ -120,6 +120,8 @@ typedef struct DisasContext {
     const GPtrArray *decoders;
     /* zicfilp extension. fcfi_enabled, lp expected or not */
     bool fcfi_enabled;
+    /* No insn so far can have changed what riscv_get_tb_cpu_state() reads. */
+    bool tb_state_kept;
     bool fcfi_lp_expected;
     /* zicfiss extension, if shadow stack was enabled during TB gen */
     bool bcfi_enabled;
@@ -292,7 +294,14 @@ static void lookup_and_goto_ptr(DisasContext *ctx)
         gen_helper_sdext_step(tcg_env);
     }
 #endif
-    tcg_gen_lookup_and_goto_ptr();
+    if (ctx->tb_state_kept && get_xl(ctx) == MXL_RV64 && !ctx->fcfi_enabled) {
+        TCGv_i64 pc = tcg_temp_new_i64();
+
+        tcg_gen_extu_tl_i64(pc, cpu_pc);
+        translator_lookup_and_goto_ptr_same_state(&ctx->base, pc);
+    } else {
+        tcg_gen_lookup_and_goto_ptr();
+    }
 }
 
 static void exit_tb(DisasContext *ctx)
@@ -1256,6 +1265,42 @@ const RISCVDecoder decoder_table[] = {
 
 const size_t decoder_table_size = ARRAY_SIZE(decoder_table);
 
+/*
+ * Whether a 32-bit insn may change state that riscv_get_tb_cpu_state() reads:
+ * vl, vtype, vstart, or anything behind a CSR.  The scalar major opcodes of
+ * the base ISA and of the A, F, D and B extensions cannot; assume that the
+ * rest can.  (The expected landing pad is state too, see fcfi_enabled.)
+ */
+static bool insn_may_change_tb_state(uint32_t insn)
+{
+    switch (extract32(insn, 0, 7)) {
+    case 0x03: /* LOAD */
+    case 0x0f: /* MISC-MEM */
+    case 0x13: /* OP-IMM */
+    case 0x17: /* AUIPC */
+    case 0x1b: /* OP-IMM-32 */
+    case 0x23: /* STORE */
+    case 0x2f: /* AMO */
+    case 0x33: /* OP */
+    case 0x37: /* LUI */
+    case 0x3b: /* OP-32 */
+    case 0x43: /* MADD */
+    case 0x47: /* MSUB */
+    case 0x4b: /* NMSUB */
+    case 0x4f: /* NMADD */
+    case 0x53: /* OP-FP */
+    case 0x63: /* BRANCH */
+    case 0x67: /* JALR */
+    case 0x6f: /* JAL */
+        return false;
+    case 0x07: /* LOAD-FP, and vector loads */
+    case 0x27: /* STORE-FP, and vector stores */
+        return extract32(insn, 12, 3) < 1 || extract32(insn, 12, 3) > 4;
+    default:
+        return true;
+    }
+}
+
 static void decode_opc(CPURISCVState *env, DisasContext *ctx)
 {
     uint32_t opcode;
@@ -1305,6 +1350,9 @@ static void decode_opc(CPURISCVState *env, DisasContext *ctx)
                                                    MO_LE));
         }
         ctx->opcode = opcode;
+        if (insn_may_change_tb_state(opcode)) {
+            ctx->tb_state_kept = false;
+        }
 
         for (guint i = 0; i < ctx->decoders->len; ++i) {
             riscv_cpu_decode_fn func = g_ptr_array_index(ctx->decoders, i);
@@ -1327,6 +1375,7 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     uint64_t ext_tb_flags = ctx->base.tb->cs_base;
 
     ctx->pc_save = ctx->base.pc_first;
+    ctx->tb_state_kept = true;
     ctx->priv = FIELD_EX32(tb_flags, TB_FLAGS, PRIV);
     ctx->mem_idx = FIELD_EX32(tb_flags, TB_FLAGS, MEM_IDX);
     ctx->mstatus_fs = FIELD_EX32(tb_flags, TB_FLAGS, FS);
