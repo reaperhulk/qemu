@@ -5229,6 +5229,142 @@ static bool reuse_carry_pass(TCGContext *s)
     return changes;
 }
 
+/*
+ * @op is "addci ca, 0, 0" where ca is a temp, which is used only by
+ * "mov d, ca; add d, d, x" after the host carry is gone.  If x has its value
+ * at @op already, add the carry to it there.
+ */
+static bool add_carry_early(TCGContext *s, TCGOp *op)
+{
+#ifdef TCG_TARGET_HAS_carry_reuse
+    TCGArg ca = op->args[0];
+    TCGOp *mov = NULL, *add, *q;
+
+    if (arg_temp(ca)->kind != TEMP_EBB) {
+        return false;
+    }
+    for (q = QTAILQ_NEXT(op, link); q; q = QTAILQ_NEXT(q, link)) {
+        const TCGOpDef *def = &tcg_op_defs[q->opc];
+
+        if (q->opc == INDEX_op_insn_start) {
+            continue;
+        }
+        if (q->opc == INDEX_op_call || q->opc == INDEX_op_discard ||
+            (def->flags & (TCG_OPF_BB_END | TCG_OPF_BB_EXIT |
+                           TCG_OPF_COND_BRANCH))) {
+            return false;
+        }
+        for (int i = 0; i < def->nb_oargs + def->nb_iargs; i++) {
+            if (q->args[i] == ca) {
+                mov = q;
+            }
+        }
+        if (mov) {
+            break;
+        }
+    }
+    /* The mov must be the last use of ca. */
+    if (!mov || mov->opc != INDEX_op_mov ||
+        !(mov->life & (DEAD_ARG << 1)) || mov->args[0] == ca) {
+        return false;
+    }
+    add = mov;
+    do {
+        add = QTAILQ_NEXT(add, link);
+    } while (add && add->opc == INDEX_op_insn_start);
+    if (!add || add->opc != INDEX_op_add || TCGOP_TYPE(add) != TCG_TYPE_I64 ||
+        add->args[0] != mov->args[0]) {
+        return false;
+    }
+    for (int i = 1; i <= 2; i++) {
+        TCGArg x = add->args[3 - i];
+
+        if (add->args[i] != mov->args[0] || x == mov->args[0] ||
+            arg_temp(x)->kind == TEMP_CONST) {
+            continue;
+        }
+        for (q = add; q != op; q = QTAILQ_PREV(q, link)) {
+            if (q != add && q->opc != INDEX_op_insn_start) {
+                for (int j = 0; j < tcg_op_defs[q->opc].nb_oargs; j++) {
+                    if (q->args[j] == x) {
+                        return false;
+                    }
+                }
+            }
+        }
+        op->args[1] = x;
+        add->opc = INDEX_op_mov;
+        add->args[1] = ca;
+        TCGOP_FLAGS(add) = 0;
+        tcg_op_remove(s, mov);
+        return true;
+    }
+#endif
+    return false;
+}
+
+/*
+ * "addci ca, 0, 0" gives a carry as a value, and "add d, x, ca" adds it to
+ * the next word.  If nothing in between changes the host carry, add that
+ * itself, so that d does not wait for ca.  Often nothing else needs ca then.
+ */
+static bool add_carry_pass(TCGContext *s)
+{
+    bool changes = false;
+#ifdef TCG_TARGET_HAS_carry_reuse
+    TCGOp *op;
+
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        TCGOp *add = op;
+        TCGArg ca;
+
+        if (op->opc != INDEX_op_addci || TCGOP_TYPE(op) != TCG_TYPE_I64 ||
+            arg_temp(op->args[1])->kind != TEMP_CONST ||
+            arg_temp(op->args[1])->val != 0 ||
+            op->args[1] != op->args[2]) {
+            continue;
+        }
+        if (add_carry_early(s, op)) {
+            changes = true;
+            continue;
+        }
+        ca = op->args[0];
+        while ((add = QTAILQ_NEXT(add, link)) != NULL) {
+            const TCGOpDef *def = &tcg_op_defs[add->opc];
+            bool writes = false;
+
+            if (add->opc == INDEX_op_insn_start) {
+                continue;
+            }
+            if (add->opc == INDEX_op_add && TCGOP_TYPE(add) == TCG_TYPE_I64 &&
+                (add->args[1] == ca) != (add->args[2] == ca)) {
+                TCGArg x = add->args[1] == ca ? add->args[2] : add->args[1];
+
+                if (arg_temp(x)->kind != TEMP_CONST) {
+                    add->opc = INDEX_op_addci;
+                    add->args[1] = x;
+                    add->args[2] = op->args[1];
+                    TCGOP_FLAGS(add) = 0;
+                    changes = true;
+                }
+                break;
+            }
+            if (add->opc == INDEX_op_mul ||
+                !tcg_target_op_keeps_carry(s, add)) {
+                break;
+            }
+            for (int i = 0; i < def->nb_oargs; i++) {
+                writes |= add->args[i] == ca;
+            }
+            if (writes) {
+                break;
+            }
+        }
+    }
+#endif
+    return changes;
+}
+
 #if defined(TCG_TARGET_HAS_INLINE_QEMU_LDST) && \
     defined(TCG_TARGET_HAS_carry_reuse)
 #define MAX_FAULT_RECIPES  TCG_MAX_INSNS
@@ -8417,6 +8553,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     ca_changes = mul_pair_pass(s);
     ca_changes |= xor_at_fault_pass(s);
     ca_changes |= reuse_carry_pass(s);
+    ca_changes |= add_carry_pass(s);
     ca_changes |= carry_at_fault_pass(s);
     if (ca_changes) {
         liveness_pass_1(s);

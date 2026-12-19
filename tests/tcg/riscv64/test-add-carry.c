@@ -74,6 +74,19 @@ static void test(uint64_t a0, uint64_t b0, uint64_t x0)
     RUN("add %[d],%[a],%[b]; sltu %[e],%[d],%[a]; ld %[b],0(%[m]);"
         "add %[e],%[b],%[e]", s, c + x0);
 
+    RUN("add %[d],%[a],%[b]; sltu %[e],%[d],%[a]; sd %[d],8(%[m]);"
+        "add %[a],%[x],%[e]; mv %[d],%[a]", x0 + c, c);
+    RUN("add %[d],%[a],%[b]; sltu %[e],%[d],%[a]; add %[a],%[x],%[e];"
+        "add %[d],%[a],%[e]", x0 + 2 * c, c);
+
+    /* Likewise, with the host flag gone before the carry is wanted. */
+    RUN("add %[d],%[a],%[b]; xor %[a],%[a],%[x]; sltu %[e],%[d],%[b];"
+        "add %[e],%[e],%[x]", s, c + x0);
+    RUN("add %[d],%[a],%[b]; xor %[a],%[a],%[x]; sltu %[e],%[d],%[b];"
+        "add %[e],%[e],%[a]", s, c + (a0 ^ x0));
+    RUN("add %[d],%[a],%[b]; xor %[a],%[a],%[x]; sltu %[e],%[d],%[b];"
+        "add %[e],%[e],%[e]", s, 2 * c);
+
     /* Not the carry: the addend, or the sum, has changed. */
     RUN("add %[d],%[a],%[b]; mv %[a],%[x]; sltu %[e],%[d],%[a]",
         s, ltu(s, x0));
