@@ -2445,6 +2445,9 @@ static bool tcg_target_op_keeps_carry(TCGContext *s, const TCGOp *op)
     case INDEX_op_st:
     case INDEX_op_st32:
         return true;
+    case INDEX_op_mb:
+        /* See tcg_out_mb. */
+        return !(op->args[0] & TCG_MO_ST_LD);
     case INDEX_op_mul:
     case INDEX_op_muluh:
     case INDEX_op_mulu2:
@@ -2517,7 +2520,7 @@ static bool tcg_out_add_carry(TCGContext *s, TCGType type,
 {
     int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
 
-    if (s->code_ptr != s->setcond_cf_ptr || a1 == a2) {
+    if (s->code_ptr != s->setcond_cf_ptr || a1 == a2 || s->carry_live) {
         return false;
     }
     if (a1 == s->setcond_cf_reg) {
@@ -2637,11 +2640,15 @@ static void tgen_addci_rii(TCGContext *s, TCGType type, TCGReg a0,
 {
     if (a2 == 0) {
         /*
-         * Implement 0 + 0 + C with -(x - x - c).
-         * Both insns leave CF == C; see TCGOP_ADDCI_KEEPS_CARRY.
+         * Implement 0 + 0 + C with MOV $0, which unlike XOR leaves CF
+         * alone, and SETB.  CF == C stays true; see
+         * TCGOP_ADDCI_KEEPS_CARRY and tcg_out_add_carry.
          */
-        tgen_arithr(s, ARITH_SBB, a0, a0);
-        tcg_out_modrm(s, OPC_GRP3_Ev, EXT3_NEG, a0);
+        tcg_out_opc(s, OPC_MOVL_Iv + LOWREGMASK(a0), 0, a0, 0);
+        tcg_out32(s, 0);
+        tcg_out_modrm(s, OPC_SETCC | JCC_JB, 0, a0);
+        s->setcond_cf_ptr = s->code_ptr;
+        s->setcond_cf_reg = a0;
     } else {
         tcg_out_movi(s, type, a0, a2);
         tgen_addcio_imm(s, type, a0, a0, a1);
