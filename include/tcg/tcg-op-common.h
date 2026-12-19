@@ -264,6 +264,12 @@ void tcg_gen_pair_i64_vec(TCGv_vec r, TCGv_i64 lo, TCGv_i64 hi);
  * Only for hosts and types that support INDEX_op_shufb_vec.
  */
 void tcg_gen_shufb_vec(TCGv_vec r, TCGv_vec a, TCGv_vec idx);
+/*
+ * For each 64-bit element: the product of the low 32 bits of A and of B,
+ * as unsigned numbers.
+ * Only for hosts and types that support INDEX_op_mulu32_vec.
+ */
+void tcg_gen_mulu32_vec(TCGv_vec r, TCGv_vec a, TCGv_vec b);
 QEMU_ARG_NONNULL
 void tcg_gen_dup_mem_vec(unsigned vece, TCGv_vec, TCGv_ptr, tcg_target_long);
 QEMU_ARG_NONNULL
