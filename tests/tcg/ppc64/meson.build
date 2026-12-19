@@ -26,6 +26,7 @@ tests += {
   '../ppc64/mul_pair.c': {},
   '../ppc64/ca32.c': {'qemu_args': ['-cpu', 'POWER9']},
   '../ppc64/carry_chain.c': {},
+  '../ppc64/dcbz_reserve.c': {},
   '../ppc64/mffsce.c': {},
   '../ppc64/mtfsf.c': {},
   '../ppc64/non_signalling_xscv.c': {'cc_feat': 'power8'},
