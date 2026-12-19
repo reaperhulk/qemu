@@ -3761,6 +3761,20 @@ static void la_global_sync(TCGContext *s, int ng)
 }
 
 /*
+ * liveness analysis: globals must have their value available, either in
+ * memory or in a register.
+ */
+static void la_global_live(TCGContext *s, int ng)
+{
+    for (int i = 0; i < ng; ++i) {
+        if (s->temps[i].state == TS_DEAD) {
+            s->temps[i].state = 0;
+            la_reset_pref(&s->temps[i]);
+        }
+    }
+}
+
+/*
  * liveness analysis: conditional branch: all temps are dead unless
  * explicitly live-across-conditional-branch, globals and local temps
  * should be synced.
@@ -3842,6 +3856,27 @@ static bool op_call_clobber(TCGContext *s, const TCGOp *op,
     }
 #endif
     return true;
+}
+
+/*
+ * Whether @op is a guest load or store that may leave globals in host
+ * registers only, with tcg_record_lazy_globals() noting where they are.
+ * If the access faults, tcg_restore_lazy_globals() writes them to env.
+ */
+bool tcg_lazy_globals;
+
+static bool op_lazy_globals(TCGContext *s, const TCGOp *op,
+                            const TCGOpDef *def)
+{
+#ifdef TCG_TARGET_HAS_QEMU_LDST_MAY_CALL
+    if (tcg_lazy_globals && s->nb_indirects == 0 &&
+        (op->opc == INDEX_op_qemu_ld || op->opc == INDEX_op_qemu_st) &&
+        !op_call_clobber(s, op, def)) {
+        MemOpIdx oi = op->args[def->nb_oargs + def->nb_iargs];
+        return tcg_target_qemu_ldst_fault_keeps_regs(get_memop(oi));
+    }
+#endif
+    return false;
 }
 
 /*
@@ -4241,7 +4276,11 @@ liveness_pass_1(TCGContext *s)
                 la_bb_end(s, nb_globals, nb_temps);
             } else if (def->flags & TCG_OPF_SIDE_EFFECTS) {
                 assert_carry_dead(s);
-                la_global_sync(s, nb_globals);
+                if (op_lazy_globals(s, op, def)) {
+                    la_global_live(s, nb_globals);
+                } else {
+                    la_global_sync(s, nb_globals);
+                }
                 if (op_call_clobber(s, op, def)) {
                     la_cross_call(s, nb_temps);
                 }
@@ -4886,6 +4925,144 @@ static void sync_globals(TCGContext *s, TCGRegSet allocated_regs)
     }
 }
 
+static void lazy_put_uleb128(GByteArray *a, uint32_t val)
+{
+    do {
+        uint8_t byte = val & 0x7f;
+
+        val >>= 7;
+        byte |= val ? 0x80 : 0;
+        g_byte_array_append(a, &byte, 1);
+    } while (val);
+}
+
+static uint32_t lazy_get_uleb128(const uint8_t **pp)
+{
+    uint32_t val = 0;
+    int shift = 0;
+    uint8_t byte;
+
+    do {
+        byte = *(*pp)++;
+        val |= (uint32_t)(byte & 0x7f) << shift;
+        shift += 7;
+    } while (byte & 0x80);
+    return val;
+}
+
+/*
+ * Compute which integer host registers hold globals that are newer than
+ * their copy in env: regs[r] is the index of the global plus 1, or 0.
+ * Anything else that is not in env (constants) is stored now.
+ */
+static void tcg_find_lazy_globals(TCGContext *s, TCGRegSet allocated_regs,
+                                  uint16_t regs[TCG_LAZY_NB_REGS])
+{
+    /*
+     * Loading a constant may spill another global: do this first.
+     * Scan for constants only if there may be one.
+     */
+    if (s->lazy_const) {
+        s->lazy_const = false;
+        for (int i = 0, n = s->nb_globals; i < n; i++) {
+            TCGTemp *ts = &s->temps[i];
+
+            if (ts->kind == TEMP_GLOBAL && ts->val_type == TEMP_VAL_CONST) {
+                temp_sync(s, ts, allocated_regs, 0, 0);
+            }
+        }
+    }
+    for (int r = TCG_LAZY_NB_REGS; r < TCG_TARGET_NB_REGS; r++) {
+        TCGTemp *ts = s->reg_to_temp[r];
+
+        if (ts && ts->kind == TEMP_GLOBAL) {
+            temp_sync(s, ts, allocated_regs, 0, 0);
+        }
+    }
+
+    for (int r = 0; r < TCG_LAZY_NB_REGS; r++) {
+        TCGTemp *ts = s->reg_to_temp[r];
+
+        regs[r] = 0;
+        if (ts && ts->kind == TEMP_GLOBAL && !ts->mem_coherent) {
+            tcg_debug_assert(ts->val_type == TEMP_VAL_REG && ts->reg == r);
+            tcg_debug_assert(ts->mem_base == tcgv_ptr_temp(tcg_env));
+            tcg_debug_assert(ts->type == TCG_TYPE_I32 ||
+                             ts->type == TCG_TYPE_I64);
+            regs[r] = temp_idx(ts) + 1;
+        }
+    }
+}
+
+/*
+ * Note that, for host code offsets [start, end) of the current TB, globals
+ * are in @regs.  Each record is uleb128: start minus the previous end,
+ * end minus start, the number of registers whose contents changed since the
+ * previous record, and (global + 1) * TCG_LAZY_NB_REGS + reg for each.
+ */
+static void tcg_record_lazy_globals(TCGContext *s, uint32_t start,
+                                    uint32_t end,
+                                    const uint16_t regs[TCG_LAZY_NB_REGS])
+{
+    int n = 0;
+
+    for (int r = 0; r < TCG_LAZY_NB_REGS; r++) {
+        n += regs[r] != s->lazy_regs[r];
+    }
+    lazy_put_uleb128(s->lazy_data, start - s->lazy_end);
+    lazy_put_uleb128(s->lazy_data, end - start);
+    lazy_put_uleb128(s->lazy_data, n);
+    for (int r = 0; r < TCG_LAZY_NB_REGS; r++) {
+        if (regs[r] != s->lazy_regs[r]) {
+            lazy_put_uleb128(s->lazy_data, regs[r] * TCG_LAZY_NB_REGS + r);
+            s->lazy_regs[r] = regs[r];
+        }
+    }
+    s->lazy_end = end;
+    s->lazy_count++;
+}
+
+/*
+ * A guest access at host code offset @off of a TB faulted: write to @env the
+ * globals that were only in host registers.  @p is the TB's lazy data,
+ * with @n records.
+ */
+void tcg_restore_lazy_globals(const uint8_t *p, uint32_t n, uint32_t off,
+                              void *env,
+                              const uint64_t host_regs[TCG_LAZY_NB_REGS])
+{
+    uint16_t regs[TCG_LAZY_NB_REGS] = { };
+    uint32_t pos = 0;
+
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t start = pos + lazy_get_uleb128(&p);
+        uint32_t end = start + lazy_get_uleb128(&p);
+
+        for (uint32_t j = lazy_get_uleb128(&p); j > 0; j--) {
+            uint32_t val = lazy_get_uleb128(&p);
+            regs[val % TCG_LAZY_NB_REGS] = val / TCG_LAZY_NB_REGS;
+        }
+        if (off < start) {
+            return;
+        }
+        if (off < end) {
+            for (int r = 0; r < TCG_LAZY_NB_REGS; r++) {
+                if (regs[r]) {
+                    const TCGTemp *ts = &tcg_ctx->temps[regs[r] - 1];
+
+                    if (ts->type == TCG_TYPE_I32) {
+                        *(uint32_t *)(env + ts->mem_offset) = host_regs[r];
+                    } else {
+                        *(uint64_t *)(env + ts->mem_offset) = host_regs[r];
+                    }
+                }
+            }
+            return;
+        }
+        pos = end;
+    }
+}
+
 /* at the end of a basic block, we assume all temporaries are dead and
    all globals are stored at their canonical location. */
 static void tcg_reg_alloc_bb_end(TCGContext *s, TCGRegSet allocated_regs)
@@ -4958,6 +5135,7 @@ static void tcg_reg_alloc_do_movi(TCGContext *s, TCGTemp *ots,
     set_temp_val_nonreg(s, ots, TEMP_VAL_CONST);
     ots->val = val;
     ots->mem_coherent = 0;
+    s->lazy_const |= ots->kind == TEMP_GLOBAL;
     if (NEED_SYNC_ARG(0)) {
         temp_sync(s, ots, s->reserved_regs, preferred_regs, IS_DEAD_ARG(0));
     } else if (IS_DEAD_ARG(0)) {
@@ -5193,6 +5371,9 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
     TCGArg new_args[TCG_MAX_OP_ARGS];
     int const_args[TCG_MAX_OP_ARGS];
     TCGCond op_cond;
+    bool lazy_globals = false;
+    uint16_t lazy_regs[TCG_LAZY_NB_REGS];
+    uint32_t lazy_start = 0;
 
     if (def->flags & TCG_OPF_CARRY_IN) {
         tcg_debug_assert(s->carry_live);
@@ -5461,7 +5642,13 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
         if (def->flags & TCG_OPF_SIDE_EFFECTS) {
             /* sync globals if the op has side effects and might trigger
                an exception. */
-            sync_globals(s, i_allocated_regs);
+            lazy_globals = op_lazy_globals(s, op, def);
+            if (lazy_globals) {
+                tcg_find_lazy_globals(s, i_allocated_regs, lazy_regs);
+                lazy_start = tcg_current_code_size(s);
+            } else {
+                sync_globals(s, i_allocated_regs);
+            }
         }
 
         /* satisfy the output constraints */
@@ -5869,6 +6056,11 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
         } else if (IS_DEAD_ARG(i)) {
             temp_dead(s, ts);
         }
+    }
+
+    if (lazy_globals) {
+        tcg_record_lazy_globals(s, lazy_start, tcg_current_code_size(s),
+                                lazy_regs);
     }
 }
 
@@ -6719,6 +6911,17 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         tcg_malloc(sizeof(uint64_t) * s->gen_tb->icount * INSN_START_WORDS);
 
     tcg_out_tb_start(s);
+
+    if (tcg_lazy_globals) {
+        if (!s->lazy_data) {
+            s->lazy_data = g_byte_array_new();
+        }
+        g_byte_array_set_size(s->lazy_data, 0);
+        memset(s->lazy_regs, 0, sizeof(s->lazy_regs));
+        s->lazy_end = 0;
+        s->lazy_count = 0;
+        s->lazy_const = false;
+    }
 
     num_insns = -1;
     s->carry_live = false;

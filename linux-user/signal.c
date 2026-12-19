@@ -658,6 +658,11 @@ void signal_init(const char *rtsig_map)
     TaskState *ts = get_task_state(thread_cpu);
     struct sigaction act, oact;
 
+#ifdef HOST_SIGNAL_HAS_TCG_REGS
+    /* host_signal_handler() calls cpu_restore_lazy_globals(). */
+    tcg_lazy_globals = true;
+#endif
+
     /* initialize signal conversion tables */
     signal_table_init(rtsig_map);
 
@@ -1059,6 +1064,14 @@ static void host_signal_handler(int host_sig, siginfo_t *info, void *puc)
      * SIGFPE, SIGTRAP are always host bugs.
      */
     if (info->si_code > 0) {
+#ifdef HOST_SIGNAL_HAS_TCG_REGS
+        if (host_sig == SIGSEGV || host_sig == SIGBUS) {
+            uint64_t regs[16];
+
+            host_signal_tcg_regs(uc, regs);
+            cpu_restore_lazy_globals(cpu, host_signal_pc(uc), regs);
+        }
+#endif
         switch (host_sig) {
         case SIGSEGV:
             /* Only returns on handle_sigsegv_accerr_write success. */

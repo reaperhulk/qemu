@@ -9,6 +9,7 @@ tests += {
   'noexec.c': {},
   'test-aes.c': {'qemu_args': ['-cpu', 'rva23u64,zk=on']},
   'test-div.c': {},
+  'test-fault-regs.c': {},
   'test-fcvtmod.c': {
     'cflags': ['-march=rv64imafdc'],
     'qemu_args': ['-cpu', 'rva23u64'],

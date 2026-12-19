@@ -28,6 +28,20 @@ static inline void *host_signal_mask(host_sigcontext *uc)
     return &uc->uc_sigmask;
 }
 
+/* Integer registers in TCGReg order, for cpu_restore_lazy_globals(). */
+#define HOST_SIGNAL_HAS_TCG_REGS
+static inline void host_signal_tcg_regs(host_sigcontext *uc, uint64_t regs[16])
+{
+    static const uint8_t map[16] = {
+        REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+        REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15,
+    };
+
+    for (int i = 0; i < 16; i++) {
+        regs[i] = uc->uc_mcontext.gregs[map[i]];
+    }
+}
+
 static inline bool host_signal_write(siginfo_t *info, host_sigcontext *uc)
 {
     return uc->uc_mcontext.gregs[REG_TRAPNO] == 0xe

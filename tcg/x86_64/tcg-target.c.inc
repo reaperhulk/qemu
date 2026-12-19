@@ -2048,6 +2048,16 @@ static bool tcg_target_qemu_ldst_may_call(TCGContext *s, MemOp opc)
                                   (opc & MO_SIZE) == MO_128).align != 0;
 }
 
+/*
+ * Whether a guest access that faults leaves every host register with its
+ * value from before the operation.  Not so for a 16-byte access in two
+ * halves, or a byte-swapped load that first clears its destination.
+ */
+static bool tcg_target_qemu_ldst_fault_keeps_regs(MemOp opc)
+{
+    return (opc & MO_SIZE) <= MO_64 && !(opc & MO_BSWAP);
+}
+
 static void tcg_out_qemu_ld_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
                                    HostAddress h, TCGType type, MemOp memop)
 {
