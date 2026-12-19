@@ -3911,7 +3911,11 @@ static void fold_ldst_offset_pass(TCGContext *s)
         if (op->opc != INDEX_op_qemu_ld && op->opc != INDEX_op_qemu_st) {
             continue;
         }
+        /* Memory ordering puts a barrier between the two in some guests. */
         prev = QTAILQ_PREV(op, link);
+        while (prev && prev->opc == INDEX_op_mb) {
+            prev = QTAILQ_PREV(prev, link);
+        }
         if (!prev || prev->opc != INDEX_op_add ||
             TCGOP_TYPE(prev) != TCG_TYPE_I64 ||
             prev->args[0] != op->args[a] || prev->args[1] == op->args[a]) {
