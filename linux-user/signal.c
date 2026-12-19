@@ -658,7 +658,7 @@ void signal_init(const char *rtsig_map)
     TaskState *ts = get_task_state(thread_cpu);
     struct sigaction act, oact;
 
-#ifdef HOST_SIGNAL_HAS_TCG_REGS
+#ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
     /* host_signal_handler() calls cpu_restore_lazy_globals(). */
     tcg_lazy_globals = true;
 #endif
@@ -1064,12 +1064,12 @@ static void host_signal_handler(int host_sig, siginfo_t *info, void *puc)
      * SIGFPE, SIGTRAP are always host bugs.
      */
     if (info->si_code > 0) {
-#ifdef HOST_SIGNAL_HAS_TCG_REGS
+#ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
         if (host_sig == SIGSEGV || host_sig == SIGBUS) {
-            uint64_t regs[16];
+            TCGFaultRegs regs;
 
-            host_signal_tcg_regs(uc, regs);
-            cpu_restore_lazy_globals(cpu, host_signal_pc(uc), regs);
+            host_signal_fault_regs(uc, &regs);
+            cpu_restore_lazy_globals(cpu, host_signal_pc(uc), &regs);
         }
 #endif
         switch (host_sig) {
