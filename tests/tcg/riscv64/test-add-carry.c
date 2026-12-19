@@ -79,6 +79,13 @@ static void test(uint64_t a0, uint64_t b0, uint64_t x0)
     RUN("add %[d],%[a],%[b]; sltu %[e],%[d],%[a]; add %[a],%[x],%[e];"
         "add %[d],%[a],%[e]", x0 + 2 * c, c);
 
+    /* The flag is wanted again after the addition of the carry. */
+    RUN("add %[d],%[a],%[b]; sltu %[e],%[d],%[a]; add %[a],%[x],%[e];"
+        "addi %[d],%[e],-1; sltiu %[e],%[d],-1; mv %[d],%[a]", x0 + c, c);
+    RUN("add %[d],%[a],%[b]; add %[a],%[a],%[x]; sltu %[e],%[d],%[b];"
+        "add %[e],%[e],%[x]; addi %[d],%[e],-1; sltiu %[a],%[d],-1",
+        c + x0 - 1, c + x0);
+
     /* Likewise, with the host flag gone before the carry is wanted. */
     RUN("add %[d],%[a],%[b]; xor %[a],%[a],%[x]; sltu %[e],%[d],%[b];"
         "add %[e],%[e],%[x]", s, c + x0);
