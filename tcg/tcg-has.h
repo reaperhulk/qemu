@@ -44,6 +44,9 @@
 #ifndef TCG_TARGET_HAS_shufb_vec
 #define TCG_TARGET_HAS_shufb_vec        0
 #endif
+#ifndef TCG_TARGET_HAS_qemu_cmpxchg
+#define TCG_TARGET_HAS_qemu_cmpxchg     0
+#endif
 #ifndef TCG_TARGET_HAS_v64
 #define TCG_TARGET_HAS_v64              0
 #endif

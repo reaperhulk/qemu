@@ -1068,6 +1068,12 @@ typedef struct TCGOutOpQemuLdSt2 {
                 TCGReg addr, MemOpIdx oi);
 } TCGOutOpQemuLdSt2;
 
+typedef struct TCGOutOpQemuCmpxchg {
+    TCGOutOp base;
+    void (*out)(TCGContext *s, TCGType type, TCGReg ret, TCGReg addr,
+                TCGReg cmpv, TCGReg newv, MemOpIdx oi);
+} TCGOutOpQemuCmpxchg;
+
 typedef struct TCGOutOpUnary {
     TCGOutOp base;
     void (*out_rr)(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1);
@@ -1213,6 +1219,9 @@ static const TCGOutOp * const all_outop[NB_OPS] = {
     OUTOP(INDEX_op_not, TCGOutOpUnary, outop_not),
     OUTOP(INDEX_op_or, TCGOutOpBinary, outop_or),
     OUTOP(INDEX_op_orc, TCGOutOpBinary, outop_orc),
+#ifdef TCG_TARGET_HAS_qemu_cmpxchg_op
+    OUTOP(INDEX_op_qemu_cmpxchg, TCGOutOpQemuCmpxchg, outop_qemu_cmpxchg),
+#endif
     OUTOP(INDEX_op_qemu_ld, TCGOutOpQemuLdSt, outop_qemu_ld),
     OUTOP(INDEX_op_qemu_ld2, TCGOutOpQemuLdSt2, outop_qemu_ld2),
     OUTOP(INDEX_op_qemu_st, TCGOutOpQemuLdSt, outop_qemu_st),
@@ -2386,6 +2395,9 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
         tcg_debug_assert(type <= TCG_TYPE_REG);
         return true;
 
+    case INDEX_op_qemu_cmpxchg:
+        return TCG_TARGET_HAS_qemu_cmpxchg;
+
     case INDEX_op_qemu_ld2:
     case INDEX_op_qemu_st2:
         tcg_debug_assert(type == TCG_TYPE_I128);
@@ -2955,6 +2967,7 @@ void tcg_dump_ops(TCGContext *s, FILE *f, bool have_prefs)
             case INDEX_op_qemu_st:
             case INDEX_op_qemu_ld2:
             case INDEX_op_qemu_st2:
+            case INDEX_op_qemu_cmpxchg:
                 {
                     const char *s_al, *s_tlb, *s_op, *s_at;
                     int32_t ofs = (uint64_t)op->args[k] >> 32;
@@ -6768,6 +6781,14 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
             out->out(s, type, new_args[0], new_args[1], new_args[2]);
         }
         break;
+
+#ifdef TCG_TARGET_HAS_qemu_cmpxchg_op
+    case INDEX_op_qemu_cmpxchg:
+        s->qemu_ldst_ofs = 0;
+        outop_qemu_cmpxchg.out(s, type, new_args[0], new_args[1],
+                               new_args[2], new_args[3], new_args[4]);
+        break;
+#endif
 
     case INDEX_op_qemu_ld2:
     case INDEX_op_qemu_st2:
