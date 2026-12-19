@@ -4227,6 +4227,177 @@ static void extract_from_shifts_pass(TCGContext *s)
 }
 
 /*
+ * Find the op that sets @arg for use at @op, among the ops shortly before
+ * it in the same extended basic block.
+ */
+static TCGOp *find_setter(TCGOp *op, TCGArg arg)
+{
+    enum { MAX_DISTANCE = 24 };
+
+    for (int i = 0; i < MAX_DISTANCE; i++) {
+        const TCGOpDef *def;
+
+        op = QTAILQ_PREV(op, link);
+        if (!op) {
+            return NULL;
+        }
+        def = &tcg_op_defs[op->opc];
+        if (op->opc == INDEX_op_insn_start) {
+            continue;
+        }
+        if (op->opc == INDEX_op_call || op->opc == INDEX_op_set_label ||
+            (def->flags & (TCG_OPF_BB_END | TCG_OPF_BB_EXIT |
+                           TCG_OPF_COND_BRANCH))) {
+            return NULL;
+        }
+        for (int j = 0; j < def->nb_oargs; j++) {
+            if (op->args[j] == arg) {
+                return op;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* As find_setter, but look through a mov from a temp. */
+static TCGOp *find_source(TCGOp *op, TCGArg arg)
+{
+    TCGOp *def = find_setter(op, arg);
+
+    if (def && def->opc == INDEX_op_mov) {
+        TCGOp *src = find_setter(def, def->args[1]);
+
+        /* The temp must not change between the mov and @op. */
+        if (src && find_setter(op, def->args[1]) == src) {
+            return src;
+        }
+    }
+    return def;
+}
+
+/*
+ * Return true if @from comes shortly before @to in the same extended basic
+ * block, and @arg has the same value as an input of both.
+ */
+static bool same_input(TCGOp *from, TCGOp *to, TCGArg arg)
+{
+    for (int i = 0; i < 64; i++) {
+        const TCGOpDef *def;
+
+        to = QTAILQ_PREV(to, link);
+        if (!to) {
+            return false;
+        }
+        def = &tcg_op_defs[to->opc];
+        if (to->opc == INDEX_op_insn_start) {
+            continue;
+        }
+        if (to->opc == INDEX_op_call || to->opc == INDEX_op_set_label ||
+            (def->flags & (TCG_OPF_BB_END | TCG_OPF_BB_EXIT |
+                           TCG_OPF_COND_BRANCH))) {
+            return false;
+        }
+        for (int j = 0; j < def->nb_oargs; j++) {
+            if (to->args[j] == arg) {
+                return false;
+            }
+        }
+        if (to == from) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Without a rotate insn, guests may combine the halves of a 32-bit rotate
+ * with the value that the result is xored to, one after the other:
+ *     shl l, x, k; sextract l, l, 0, 32; extract r, x, 32 - k, k;
+ *     xor t, a, l; xor d, t, r
+ * The halves have no bits in common, so this is d = a ^ sext(rotl32(x, k)).
+ */
+static void xor_rotate_pass(TCGContext *s)
+{
+    TCGOp *op;
+
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        TCGOp *xor1, *sext, *shl, *ext, *new;
+        TCGArg a, x, lo, rot, res, sum;
+        int64_t k;
+        int i;
+
+        if (op->opc != INDEX_op_xor || TCGOP_TYPE(op) != TCG_TYPE_I64) {
+            continue;
+        }
+        /* Either input may be the first xor, and either half may be first. */
+        for (i = 1; i <= 2; i++) {
+            xor1 = find_setter(op, op->args[i]);
+            ext = find_source(op, op->args[3 - i]);
+            if (xor1 && ext && xor1->opc == INDEX_op_xor &&
+                TCGOP_TYPE(xor1) == TCG_TYPE_I64 &&
+                ext->opc == INDEX_op_extract &&
+                TCGOP_TYPE(ext) == TCG_TYPE_I64 &&
+                ext->args[2] && ext->args[2] + ext->args[3] == 32) {
+                break;
+            }
+        }
+        if (i > 2) {
+            continue;
+        }
+        k = ext->args[3];
+        for (i = 1; i <= 2; i++) {
+            sext = find_source(xor1, xor1->args[i]);
+            if (!sext || sext->opc != INDEX_op_sextract ||
+                TCGOP_TYPE(sext) != TCG_TYPE_I64 ||
+                sext->args[2] != 0 || sext->args[3] != 32) {
+                continue;
+            }
+            shl = find_setter(sext, sext->args[1]);
+            if (shl && shl->opc == INDEX_op_shl &&
+                TCGOP_TYPE(shl) == TCG_TYPE_I64 &&
+                arg_temp(shl->args[2])->kind == TEMP_CONST &&
+                arg_temp(shl->args[2])->val == k &&
+                shl->args[1] == ext->args[1] &&
+                (same_input(shl, ext, ext->args[1]) ||
+                 same_input(ext, shl, ext->args[1]))) {
+                break;
+            }
+        }
+        if (i > 2) {
+            continue;
+        }
+        a = xor1->args[3 - i];
+        x = shl->args[1];
+        if (a == xor1->args[i]) {
+            continue;
+        }
+
+        lo = temp_arg(tcg_temp_new_internal(TCG_TYPE_I32, TEMP_EBB));
+        rot = temp_arg(tcg_temp_new_internal(TCG_TYPE_I32, TEMP_EBB));
+        res = temp_arg(tcg_temp_new_internal(TCG_TYPE_I64, TEMP_EBB));
+        sum = temp_arg(tcg_temp_new_internal(TCG_TYPE_I64, TEMP_EBB));
+        new = tcg_op_insert_before(s, shl, INDEX_op_extrl_i64_i32,
+                                   TCG_TYPE_I32, 2);
+        new->args[0] = lo;
+        new->args[1] = x;
+        new = tcg_op_insert_before(s, shl, INDEX_op_rotl, TCG_TYPE_I32, 3);
+        new->args[0] = rot;
+        new->args[1] = lo;
+        new->args[2] = temp_arg(tcg_constant_internal(TCG_TYPE_I32, k));
+        new = tcg_op_insert_before(s, shl, INDEX_op_ext_i32_i64,
+                                   TCG_TYPE_I64, 2);
+        new->args[0] = res;
+        new->args[1] = rot;
+        new = tcg_op_insert_before(s, xor1, INDEX_op_xor, TCG_TYPE_I64, 3);
+        new->args[0] = sum;
+        new->args[1] = a;
+        new->args[2] = res;
+        op->opc = INDEX_op_mov;
+        op->args[1] = sum;
+    }
+}
+
+/*
  * Liveness analysis: Verify the lifetime of TEMP_TB, and reduce
  * to TEMP_EBB, if possible.
  */
@@ -7439,6 +7610,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 
     dead_store_pass(s);
     fold_ldst_offset_pass(s);
+    xor_rotate_pass(s);
     extract_from_shifts_pass(s);
     carry_from_add_pass(s);
     reachable_code_pass(s);
