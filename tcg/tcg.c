@@ -4205,6 +4205,19 @@ static void low_half_pass(TCGContext *s)
     if (TCG_TARGET_REG_BITS != 64) {
         return;
     }
+    /* Most blocks have no 32-bit arithmetic. */
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        if ((op->opc == INDEX_op_sextract || op->opc == INDEX_op_extract) &&
+            op->args[2] == 0 && op->args[3] == 32 &&
+            TCGOP_TYPE(op) == TCG_TYPE_I64) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) {
+        return;
+    }
+    any = false;
     need = tcg_malloc(nb_temps);
     memset(need, NEED_NONE, nb_temps);
 
