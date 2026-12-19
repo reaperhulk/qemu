@@ -364,6 +364,9 @@ struct TCGOp {
  */
 #define TCGOP_QEMU_LD_TO_VEC     0x80
 
+/* For INDEX_op_rotl: the count is constant; see rotl_imm_pass. */
+#define TCGOP_ROTL_IMM           1
+
 /* Make sure operands fit in the bitfields above.  */
 QEMU_BUILD_BUG_ON(NB_OPS > (1 << 8));
 
