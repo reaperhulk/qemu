@@ -34,11 +34,15 @@
 #define TCG_TARGET_HAS_cmpsel_vec       0
 #define TCG_TARGET_HAS_tst_vec          0
 #define TCG_TARGET_HAS_pair_vec         0
+#define TCG_TARGET_HAS_shufb_vec        0
 #else
 #define TCG_TARGET_MAYBE_vec            1
 #endif
 #ifndef TCG_TARGET_HAS_pair_vec
 #define TCG_TARGET_HAS_pair_vec         0
+#endif
+#ifndef TCG_TARGET_HAS_shufb_vec
+#define TCG_TARGET_HAS_shufb_vec        0
 #endif
 #ifndef TCG_TARGET_HAS_v64
 #define TCG_TARGET_HAS_v64              0
