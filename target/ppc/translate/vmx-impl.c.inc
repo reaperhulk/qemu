@@ -2914,6 +2914,63 @@ static void gen_vshasigmaw_pair_dup_vec(unsigned vece, TCGv_vec d, TCGv_vec a,
     tcg_gen_bitsel_vec(MO_64, d, m, lo, hi);
 }
 
+/*
+ * The same for hosts that shift each element by its own count.  One shift
+ * then serves both functions, and there is nothing to merge afterwards.
+ */
+static void gen_vshasigmaw_pair_var_vec(TCGv_vec d, TCGv_vec a,
+                                        int64_t c, bool rot)
+{
+    int st2 = (c >> 1) & 2;
+    const int *rh = vshasigmaw_rot[st2 | ((c >> 1) & 1)];
+    const int *rl = vshasigmaw_rot[st2 | (c & 1)];
+    TCGv_vec res = tcg_temp_new_vec_matching(d);
+    TCGv_vec t = tcg_temp_new_vec_matching(d);
+    TCGv_vec u = tcg_temp_new_vec_matching(d);
+
+    /* D may be A. */
+    for (int i = 0; i < 3; i++) {
+        TCGv_vec r = i ? t : res;
+        uint64_t right = deposit64(rl[i], 32, 32, rh[i]);
+        uint64_t left = deposit64(32 - rl[i], 32, 32, 32 - rh[i]);
+
+        if (i == 2 && !st2) {
+            tcg_gen_shrv_vec(MO_32, r, a,
+                             tcg_constant_vec_matching(d, MO_64, right));
+        } else if (rot) {
+            tcg_gen_rotlv_vec(MO_32, r, a,
+                              tcg_constant_vec_matching(d, MO_64, left));
+        } else {
+            tcg_gen_shrv_vec(MO_32, r, a,
+                             tcg_constant_vec_matching(d, MO_64, right));
+            tcg_gen_shlv_vec(MO_32, u, a,
+                             tcg_constant_vec_matching(d, MO_64, left));
+            tcg_gen_or_vec(MO_32, r, r, u);
+        }
+        if (i) {
+            tcg_gen_xor_vec(MO_32, res, res, r);
+        }
+    }
+    tcg_gen_mov_vec(d, res);
+}
+
+static void gen_vshasigmaw_pair_rotv_vec(unsigned vece, TCGv_vec d,
+                                         TCGv_vec a, int64_t c)
+{
+    gen_vshasigmaw_pair_var_vec(d, a, c, true);
+}
+
+static void gen_vshasigmaw_pair_shv_vec(unsigned vece, TCGv_vec d,
+                                        TCGv_vec a, int64_t c)
+{
+    gen_vshasigmaw_pair_var_vec(d, a, c, false);
+}
+
+static bool vshasigma_host_has(TCGOpcode opc)
+{
+    return tcg_can_emit_vec_op(opc, TCG_TYPE_V128, MO_32) > 0;
+}
+
 static void gen_vshasigma(DisasContext *ctx, unsigned vece)
 {
     static const TCGOpcode vecop_list[] = {
@@ -2948,6 +3005,24 @@ static void gen_vshasigma(DisasContext *ctx, unsigned vece)
         .opt_opc = shi_list,
         .vece = MO_64
     };
+    static const TCGOpcode rotv_list[] = {
+        INDEX_op_rotlv_vec, INDEX_op_shrv_vec, 0
+    };
+    static const GVecGen2i pair_rotv_op = {
+        .fni8 = gen_vshasigmaw_pair_i64,
+        .fniv = gen_vshasigmaw_pair_rotv_vec,
+        .opt_opc = rotv_list,
+        .vece = MO_32
+    };
+    static const TCGOpcode shv_list[] = {
+        INDEX_op_shlv_vec, INDEX_op_shrv_vec, 0
+    };
+    static const GVecGen2i pair_shv_op = {
+        .fni8 = gen_vshasigmaw_pair_i64,
+        .fniv = gen_vshasigmaw_pair_shv_vec,
+        .opt_opc = shv_list,
+        .vece = MO_32
+    };
     int st_six = rB(ctx->opcode);
     int st2 = st_six & 0x10 ? 2 : 0;
     int six = st_six & 0xf;
@@ -2965,11 +3040,20 @@ static void gen_vshasigma(DisasContext *ctx, unsigned vece)
                             st2 | (six & 1), &ops[0]);
         } else if ((six >> 2) == (six & 3)) {
             /* Both doublewords compute the same two functions. */
-            bool rot = tcg_can_emit_vec_op(INDEX_op_rotli_vec,
-                                           TCG_TYPE_V128, MO_32) > 0;
+            const GVecGen2i *op = &pair_dup_op;
+
+            if (vshasigma_host_has(INDEX_op_shrv_vec) &&
+                vshasigma_host_has(INDEX_op_rotlv_vec)) {
+                op = &pair_rotv_op;
+            } else if (vshasigma_host_has(INDEX_op_rotli_vec)) {
+                op = &pair_op;
+            } else if (vshasigma_host_has(INDEX_op_shrv_vec) &&
+                       vshasigma_host_has(INDEX_op_shlv_vec)) {
+                op = &pair_shv_op;
+            }
 
             tcg_gen_gvec_2i(avr_full_offset(rd), avr_full_offset(ra), 16, 16,
-                            st2 * 2 | (six & 3), rot ? &pair_op : &pair_dup_op);
+                            st2 * 2 | (six & 3), op);
         } else {
             TCGv_i64 hi = tcg_temp_new_i64();
             TCGv_i64 lo = tcg_temp_new_i64();
