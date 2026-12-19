@@ -1294,17 +1294,11 @@ static bool trans_XXPERMR(DisasContext *ctx, arg_XX3 *a)
 
 static bool trans_XXPERMDI(DisasContext *ctx, arg_XX3_dm *a)
 {
-    TCGv_i64 t0, t1;
-
     REQUIRE_INSNS_FLAGS2(ctx, VSX);
     REQUIRE_VSX(ctx);
 
-    t0 = tcg_temp_new_i64();
-    t1 = tcg_temp_new_i64();
-
-    get_cpu_vsr(t0, a->xa, (a->dm & 2) == 0);
-    get_cpu_vsr(t1, a->xb, (a->dm & 1) == 0);
-    set_cpu_vsr_pair(a->xt, t0, t1);
+    gen_vsr_merge_dw(a->xt, a->xa, (a->dm & 2) == 0,
+                     a->xb, (a->dm & 1) == 0);
     return true;
 }
 

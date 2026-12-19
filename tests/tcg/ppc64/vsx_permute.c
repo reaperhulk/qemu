@@ -31,6 +31,7 @@ static void INSN##_##IMM##_##T##_##A##_##B(V *t, const V *a, const V *b) \
 
 #define REGS(F, I, N)                                                   \
     F(I, N, 1, 2, 3) F(I, N, 2, 2, 3) F(I, N, 3, 2, 3) F(I, N, 2, 2, 2) \
+    F(I, N, 1, 2, 2) F(I, N, 40, 41, 41)                                \
     F(I, N, 40, 41, 5) F(I, N, 41, 41, 42) F(I, N, 42, 41, 42)
 #define ALL(F)                                                          \
     REGS(F, xxpermdi, 0) REGS(F, xxpermdi, 1)                           \

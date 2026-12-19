@@ -24,6 +24,9 @@ static inline void set_avr64(int regno, TCGv_i64 src, bool high)
     tcg_gen_st_i64(src, tcg_env, avr64_offset(regno, high));
 }
 
+/* A whole VSR with only the high doubleword set. */
+static const ppc_vsr_t vsr_high_mask = { .VsrD(0) = -1 };
+
 /*
  * Set both doublewords of a VSR.  Vector insns read the register with one
  * 16-byte load, and a host cannot forward two 8-byte stores to such a load:
@@ -32,8 +35,6 @@ static inline void set_avr64(int regno, TCGv_i64 src, bool high)
  */
 static void set_cpu_vsr_pair(int n, TCGv_i64 high, TCGv_i64 low)
 {
-    static const ppc_vsr_t high_mask = { .VsrD(0) = -1 };
-
     if (high == low) {
         tcg_gen_gvec_dup_i64(MO_64, vsr_full_offset(n), 16, 16, high);
     } else if (tcg_can_emit_vec_op(INDEX_op_and_vec, TCG_TYPE_V128, MO_64)) {
@@ -43,13 +44,60 @@ static void set_cpu_vsr_pair(int n, TCGv_i64 high, TCGv_i64 low)
 
         tcg_gen_dup_i64_vec(MO_64, h, high);
         tcg_gen_dup_i64_vec(MO_64, l, low);
-        tcg_gen_ld_vec(m, tcg_constant_ptr(&high_mask), 0);
+        tcg_gen_ld_vec(m, tcg_constant_ptr(&vsr_high_mask), 0);
         tcg_gen_bitsel_vec(MO_64, h, m, h, l);
         tcg_gen_st_vec(h, tcg_env, vsr_full_offset(n));
     } else {
         tcg_gen_st_i64(high, tcg_env, vsr64_offset(n, true));
         tcg_gen_st_i64(low, tcg_env, vsr64_offset(n, false));
     }
+}
+
+/*
+ * Set VSR T to a doubleword of VSR A (its high one if A_HIGH) and one of
+ * VSR B.  T may be A or B.  A half that stays in place is read with its
+ * whole register, whose value TCG often still has in a host register.
+ */
+static void gen_vsr_merge_dw(int t, int a, bool a_high, int b, bool b_high)
+{
+    TCGv_vec h, l, m;
+
+    if (!tcg_can_emit_vec_op(INDEX_op_and_vec, TCG_TYPE_V128, MO_64)) {
+        TCGv_i64 hi = tcg_temp_new_i64();
+        TCGv_i64 lo = tcg_temp_new_i64();
+
+        tcg_gen_ld_i64(hi, tcg_env, vsr64_offset(a, a_high));
+        tcg_gen_ld_i64(lo, tcg_env, vsr64_offset(b, b_high));
+        set_cpu_vsr_pair(t, hi, lo);
+        return;
+    }
+    if (a == b && a_high == b_high) {
+        tcg_gen_gvec_dup_mem(MO_64, vsr_full_offset(t),
+                             vsr64_offset(a, a_high), 16, 16);
+        return;
+    }
+    if (a == b && a_high) {
+        tcg_gen_gvec_mov(MO_64, vsr_full_offset(t), vsr_full_offset(a),
+                         16, 16);
+        return;
+    }
+
+    h = tcg_temp_new_vec(TCG_TYPE_V128);
+    l = tcg_temp_new_vec(TCG_TYPE_V128);
+    m = tcg_temp_new_vec(TCG_TYPE_V128);
+    if (a_high) {
+        tcg_gen_ld_vec(h, tcg_env, vsr_full_offset(a));
+    } else {
+        tcg_gen_dup_mem_vec(MO_64, h, tcg_env, vsr64_offset(a, false));
+    }
+    if (b_high) {
+        tcg_gen_dup_mem_vec(MO_64, l, tcg_env, vsr64_offset(b, true));
+    } else {
+        tcg_gen_ld_vec(l, tcg_env, vsr_full_offset(b));
+    }
+    tcg_gen_ld_vec(m, tcg_constant_ptr(&vsr_high_mask), 0);
+    tcg_gen_bitsel_vec(MO_64, h, m, h, l);
+    tcg_gen_st_vec(h, tcg_env, vsr_full_offset(t));
 }
 
 static void set_avr64_pair(int regno, TCGv_i64 high, TCGv_i64 low)
@@ -1951,6 +1999,12 @@ static void gen_vsldoi(DisasContext *ctx)
 
     if (unlikely(!ctx->altivec_enabled)) {
         gen_exception(ctx, POWERPC_EXCP_VPU);
+        return;
+    }
+
+    if (sh == 8) {
+        gen_vsr_merge_dw(rD(ctx->opcode) + 32, rA(ctx->opcode) + 32, false,
+                         rB(ctx->opcode) + 32, true);
         return;
     }
 
