@@ -1,0 +1,217 @@
+# Builds the qemu-user binaries that pyca/verified-garbage's CI runs its
+# PPC64LE and RISC-V tests under, tests them, and publishes them as a
+# GitHub Release.
+#
+# A push of a tag `vg-YYYYMMDD.N` builds, tests and publishes. A manual run
+# (workflow_dispatch) builds and tests only, as a dry run. The tag must point
+# at a commit that has this file, since a tag push runs the workflow as it is
+# at that commit.
+#
+# The binaries are static (no dependency on the runner's glibc or glib) and
+# built for x86-64-v3, the least CI has. TCG's x86-64 backend chooses
+# between AVX2 and AVX-512 at run time, so the same binary runs on every CI
+# host: the smoke test runs verified-garbage's tests natively, on whichever
+# path the runner's CPU takes, and again under the distribution's
+# qemu-x86_64 presenting a Haswell (AVX2, no AVX-512), so that the AVX2 path
+# is always tested.
+
+name: vg release
+
+on:
+  push:
+    tags: ["vg-*"]
+  workflow_dispatch:
+    inputs:
+      vg-ref:
+        description: "pyca/verified-garbage ref to smoke-test with"
+        default: main
+
+permissions:
+  contents: read
+
+env:
+  TARGETS: riscv64-linux-user,ppc64le-linux-user
+  CROSS_PACKAGES: >-
+    gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
+    gcc-powerpc64le-linux-gnu libc6-dev-ppc64el-cross
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends \
+            ninja-build libglib2.0-dev libpcre2-dev $CROSS_PACKAGES
+      # Tests are enabled only for tests/tcg, which the cross compilers
+      # build; they do not change the emulators.
+      - name: Configure
+        run: |
+          mkdir build
+          cd build
+          ../configure --static -Dx86_version=3 --target-list="$TARGETS" \
+            --without-default-features --disable-system --disable-tools \
+            --disable-docs --disable-debug-info --disable-containers \
+            --enable-tests \
+            --cross-cc-riscv64=riscv64-linux-gnu-gcc \
+            --cross-cc-ppc64le=powerpc64le-linux-gnu-gcc \
+            | tee configure.log
+      - name: Build
+        working-directory: build
+        run: ninja qemu-riscv64 qemu-ppc64le
+      - name: Run tests/tcg
+        working-directory: build
+        run: |
+          pyvenv/bin/meson test --print-errorlogs --num-processes "$(nproc)" \
+            --suite tcg-riscv64-linux-user --suite tcg-ppc64le-linux-user
+      - name: Package
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          mkdir dist
+          for q in qemu-riscv64 qemu-ppc64le; do
+            strip -o "dist/$q" "build/$q"
+          done
+          {
+            echo "ref: $REF_NAME"
+            echo "commit: $GITHUB_SHA"
+            echo "upstream version: $(cat VERSION)"
+            echo "built on: $(. /etc/os-release && echo "$PRETTY_NAME"), $(gcc --version | head -n1)"
+            echo "configure: $(sed -n 's/^# Configured with: //p' build/config.log)"
+            echo
+            dist/qemu-riscv64 --version | head -n1
+          } > dist/build-info.txt
+          cat dist/build-info.txt
+          file dist/qemu-*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # verified-garbage's tests, cross-compiled as its CI builds them, under
+  # the new binary.
+  smoke-test:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - guest: riscv64
+            target: riscv64gc-unknown-linux-gnu
+            cross: riscv64-linux-gnu
+            # As verified-garbage's CI: the Rust target's baseline, RV64GC.
+            cpu: rv64
+          - guest: ppc64le
+            target: powerpc64le-unknown-linux-gnu
+            cross: powerpc64le-linux-gnu
+            cpu: ""
+    env:
+      WYCHEPROOF_ROOT: ${{ github.workspace }}/wycheproof
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: dist
+          path: dist
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pyca/verified-garbage
+          ref: ${{ inputs.vg-ref || 'main' }}
+          path: vg
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: C2SP/wycheproof
+          path: wycheproof
+          persist-credentials: false
+      # qemu-user only for qemu-x86_64, which runs the new binary on a
+      # Haswell below.
+      - name: Install the cross toolchain
+        run: |
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends \
+            qemu-user "gcc-${{ matrix.cross }}" "libc6-dev-$(echo '${{ matrix.guest }}' | sed 's/ppc64le/ppc64el/')-cross"
+          rustup toolchain install stable --profile minimal --target "${{ matrix.target }}"
+          rustup default stable
+      - name: Set up the runner
+        env:
+          TARGET: ${{ matrix.target }}
+          CROSS: ${{ matrix.cross }}
+          GUEST: ${{ matrix.guest }}
+          QEMU_CPU: ${{ matrix.cpu }}
+        run: |
+          chmod +x dist/qemu-*
+          qemu="$GITHUB_WORKSPACE/dist/qemu-$GUEST"
+          "$qemu" --version
+          var=$(echo "$TARGET" | tr a-z- A-Z_)
+          {
+            echo "LINKER_VAR=CARGO_TARGET_${var}_LINKER"
+            echo "RUNNER_VAR=CARGO_TARGET_${var}_RUNNER"
+            echo "CARGO_TARGET_${var}_LINKER=$CROSS-gcc"
+            echo "QEMU_RUN=$qemu ${QEMU_CPU:+-cpu $QEMU_CPU }-L /usr/$CROSS"
+          } | tee -a "$GITHUB_ENV"
+          if grep -qw avx512bw /proc/cpuinfo; then
+            echo "::notice::$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-): has AVX-512, so the native run tests TCG's AVX-512 path"
+          else
+            echo "::notice::$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-): no AVX-512, so the native run tests TCG's AVX2 path"
+          fi
+      - name: Build verified-garbage's tests
+        working-directory: vg
+        run: cargo test --locked --no-run
+      - name: Run every test natively
+        working-directory: vg
+        run: env "$RUNNER_VAR=$QEMU_RUN" cargo test --locked
+      # The outer QEMU makes this about 20 times slower: only tests that
+      # use the guest's vector and scalar crypto code heavily.
+      - name: Run vector-heavy tests on a Haswell (AVX2, no AVX-512)
+        working-directory: vg
+        run: |
+          env "$RUNNER_VAR=qemu-x86_64 -cpu Haswell $QEMU_RUN" \
+            cargo test --locked -- sha3 aes chacha blowfish mlkem 2> >(grep -v "TCG doesn't support requested feature" >&2)
+
+  publish:
+    needs: [build, smoke-test]
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/vg-') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: dist
+          path: dist
+      - name: Checksums
+        working-directory: dist
+        run: |
+          chmod +x qemu-*
+          sha256sum qemu-riscv64 qemu-ppc64le | tee SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/qemu-riscv64
+            dist/qemu-ppc64le
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "qemu-user for pyca/verified-garbage's CI: static, x86-64-v3."
+            echo
+            echo '```'
+            cat dist/build-info.txt
+            echo
+            cat dist/SHA256SUMS
+            echo '```'
+          } > notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$TAG" --notes-file notes.md \
+            dist/qemu-riscv64 dist/qemu-ppc64le dist/SHA256SUMS dist/build-info.txt
