@@ -404,6 +404,7 @@ static bool tcg_target_const_match(int64_t val, int ct,
 #define OPC_SHUFPD      (0xc6 | P_EXT | P_DATA16)
 #define OPC_SHUFPS      (0xc6 | P_EXT)
 #define OPC_SHLX        (0xf7 | P_EXT38 | P_DATA16)
+#define OPC_RORX        (0xf0 | P_EXT3A | P_SIMDF2)
 #define OPC_SHRX        (0xf7 | P_EXT38 | P_SIMDF2)
 #define OPC_SHRD_Ib     (0xac | P_EXT)
 #define OPC_STC         (0xf9)
@@ -3169,6 +3170,8 @@ static void tgen_rotl(TCGContext *s, TCGType type,
                      TCGReg a0, TCGReg a1, TCGReg a2)
 {
     int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    tcg_debug_assert(a0 == a1);
     tcg_out_modrm(s, OPC_SHIFT_cl + rexw, SHIFT_ROL, a0);
 }
 
@@ -3176,11 +3179,23 @@ static void tgen_rotli(TCGContext *s, TCGType type,
                       TCGReg a0, TCGReg a1, tcg_target_long a2)
 {
     int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    if (a0 != a1) {
+        tcg_out_vex_modrm(s, OPC_RORX + rexw, a0, 0, a1);
+        tcg_out8(s, -a2 & (type == TCG_TYPE_I32 ? 31 : 63));
+        return;
+    }
     tcg_out_shifti(s, SHIFT_ROL + rexw, a0, a2);
 }
 
+static TCGConstraintSetIndex cset_rotl(TCGType type, unsigned flags)
+{
+    return flags & TCGOP_ROTL_IMM ? C_O1_I2(r, r, ci) : C_O1_I2(r, 0, ci);
+}
+
 static const TCGOutOpBinary outop_rotl = {
-    .base.static_constraint = C_O1_I2(r, 0, ci),
+    .base.static_constraint = C_Dynamic,
+    .base.dynamic_constraint = cset_rotl,
     .out_rrr = tgen_rotl,
     .out_rri = tgen_rotli,
 };
