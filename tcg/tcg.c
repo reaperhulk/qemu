@@ -2478,6 +2478,8 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
         return has_type && TCG_TARGET_HAS_minmax_vec;
     case INDEX_op_pair_vec:
         return type == TCG_TYPE_V128 && has_type && TCG_TARGET_HAS_pair_vec;
+    case INDEX_op_shufb_vec:
+        return type == TCG_TYPE_V128 && has_type && TCG_TARGET_HAS_shufb_vec;
     case INDEX_op_bitsel_vec:
         return has_type && TCG_TARGET_HAS_bitsel_vec;
     case INDEX_op_cmpsel_vec:
