@@ -453,6 +453,9 @@ struct TCGContext {
     uint16_t gen_insn_end_off[TCG_MAX_INSNS];
     uint64_t *gen_insn_data;
 
+    /* Constant to add to the address of the qemu_ld/st being emitted. */
+    int32_t qemu_ldst_ofs;
+
     /* Where globals are at each lazy guest access; see tcg_lazy_globals. */
     GByteArray *lazy_data;
     uint32_t lazy_count;
