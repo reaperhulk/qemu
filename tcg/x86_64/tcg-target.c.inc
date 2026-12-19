@@ -2032,6 +2032,22 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
     return ldst;
 }
 
+/*
+ * Whether a guest load or store of @opc may call a helper.  With softmmu
+ * the TLB miss path calls one.  In user mode the only slow path is the
+ * alignment check of prepare_host_addr, so without one the operation is
+ * inline code, and the register allocator need not treat it as a call.
+ */
+#define TCG_TARGET_HAS_QEMU_LDST_MAY_CALL
+static bool tcg_target_qemu_ldst_may_call(TCGContext *s, MemOp opc)
+{
+    if (tcg_use_softmmu) {
+        return true;
+    }
+    return atom_and_align_for_opc(s, opc, MO_ATOM_WITHIN16,
+                                  (opc & MO_SIZE) == MO_128).align != 0;
+}
+
 static void tcg_out_qemu_ld_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
                                    HostAddress h, TCGType type, MemOp memop)
 {

@@ -3825,6 +3825,26 @@ static void la_cross_call(TCGContext *s, int nt)
 }
 
 /*
+ * Whether @op clobbers the call-clobbered registers.  A guest load or
+ * store is marked as a call because its slow path calls a helper; a
+ * backend that can tell when there is no slow path says so.
+ */
+static bool op_call_clobber(TCGContext *s, const TCGOp *op,
+                            const TCGOpDef *def)
+{
+    if (!(def->flags & TCG_OPF_CALL_CLOBBER)) {
+        return false;
+    }
+#ifdef TCG_TARGET_HAS_QEMU_LDST_MAY_CALL
+    if (op->opc == INDEX_op_qemu_ld || op->opc == INDEX_op_qemu_st) {
+        MemOpIdx oi = op->args[def->nb_oargs + def->nb_iargs];
+        return tcg_target_qemu_ldst_may_call(s, get_memop(oi));
+    }
+#endif
+    return true;
+}
+
+/*
  * Liveness analysis: Verify the lifetime of TEMP_TB, and reduce
  * to TEMP_EBB, if possible.
  */
@@ -4222,7 +4242,7 @@ liveness_pass_1(TCGContext *s)
             } else if (def->flags & TCG_OPF_SIDE_EFFECTS) {
                 assert_carry_dead(s);
                 la_global_sync(s, nb_globals);
-                if (def->flags & TCG_OPF_CALL_CLOBBER) {
+                if (op_call_clobber(s, op, def)) {
                     la_cross_call(s, nb_temps);
                 }
             }
@@ -5429,7 +5449,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
     } else if (def->flags & TCG_OPF_BB_END) {
         tcg_reg_alloc_bb_end(s, i_allocated_regs);
     } else {
-        if (def->flags & TCG_OPF_CALL_CLOBBER) {
+        if (op_call_clobber(s, op, def)) {
             assert_carry_dead(s);
             /* XXX: permit generic clobber register list ? */
             for (i = 0; i < TCG_TARGET_NB_REGS; i++) {
