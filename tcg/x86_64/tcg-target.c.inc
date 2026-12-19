@@ -1949,6 +1949,7 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
         h->seg = 0;
     } else {
         *h = x86_guest_base;
+        h->ofs += s->qemu_ldst_ofs;
     }
     h->base = addr;
     h->aa = atom_and_align_for_opc(s, opc, MO_ATOM_WITHIN16, s_bits == MO_128);
@@ -2046,6 +2047,18 @@ static bool tcg_target_qemu_ldst_may_call(TCGContext *s, MemOp opc)
     }
     return atom_and_align_for_opc(s, opc, MO_ATOM_WITHIN16,
                                   (opc & MO_SIZE) == MO_128).align != 0;
+}
+
+/*
+ * Whether the displacement of a user-mode guest access can also hold @ofs.
+ */
+static bool tcg_target_qemu_ldst_ofs_ok(int64_t ofs)
+{
+    if (tcg_use_softmmu) {
+        return false;
+    }
+    return ofs == (int32_t)ofs &&
+           x86_guest_base.ofs + ofs == (int32_t)(x86_guest_base.ofs + ofs);
 }
 
 /*
