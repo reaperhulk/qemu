@@ -401,6 +401,7 @@ static bool tcg_target_const_match(int64_t val, int ct,
 #define OPC_SHIFT_Ib	(0xc1)
 #define OPC_SHIFT_cl	(0xd3)
 #define OPC_SARX        (0xf7 | P_EXT38 | P_SIMDF3)
+#define OPC_SHUFPD      (0xc6 | P_EXT | P_DATA16)
 #define OPC_SHUFPS      (0xc6 | P_EXT)
 #define OPC_SHLX        (0xf7 | P_EXT38 | P_DATA16)
 #define OPC_SHRX        (0xf7 | P_EXT38 | P_SIMDF2)
@@ -681,6 +682,7 @@ static int vex_to_evex(int opc)
     case OPC_PSUBQ:
     case OPC_PUNPCKHQDQ:
     case OPC_PUNPCKLQDQ:
+    case OPC_SHUFPD:
     case OPC_VPBROADCASTQ:
         opc |= P_VEXW;
         break;
@@ -4259,6 +4261,10 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
     case INDEX_op_mulu32_vec:
         tcg_out_vex_modrm(s, OPC_PMULUDQ, a0, a1, a2);
         break;
+    case INDEX_op_merge64_vec:
+        tcg_out_vex_modrm(s, OPC_SHUFPD, a0, a1, a2);
+        tcg_out8(s, args[3]);
+        break;
 
     case INDEX_op_x86_psrldq_vec:
         tcg_out_vex_modrm(s, OPC_GRP14, 3, a0, a1);
@@ -4287,6 +4293,7 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
         return C_O1_I2(x, rx, rx);
 
     case INDEX_op_shufb_vec:
+    case INDEX_op_merge64_vec:
     case INDEX_op_mulu32_vec:
     case INDEX_op_add_vec:
     case INDEX_op_sub_vec:
