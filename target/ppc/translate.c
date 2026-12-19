@@ -2651,7 +2651,15 @@ static void gen_lookup_and_goto_ptr(DisasContext *ctx)
             pmu_count_insns(ctx);
         }
 
+#if TARGET_LONG_BITS == 64
+        /*
+         * Every insn that can change hflags ends the TB, and only branches
+         * come here, so the flags are still those of this TB.
+         */
+        translator_lookup_and_goto_ptr_same_state(&ctx->base, cpu_nip);
+#else
         tcg_gen_lookup_and_goto_ptr();
+#endif
     }
 }
 
