@@ -24,6 +24,8 @@
 #define have_avx512bw     ((cpuinfo & CPUINFO_AVX512BW) && have_avx512vl)
 #define have_avx512dq     ((cpuinfo & CPUINFO_AVX512DQ) && have_avx512vl)
 #define have_avx512vbmi2  ((cpuinfo & CPUINFO_AVX512VBMI2) && have_avx512vl)
+/* For xmm16-31, each VEX insn that we use must have an EVEX form. */
+#define have_xmm32        (have_avx512bw && have_avx512dq)
 
 /* optional instructions */
 /* Keep 32-bit values zero-extended in a register.  */
