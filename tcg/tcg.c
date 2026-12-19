@@ -4013,6 +4013,14 @@ static void assert_carry_dead(TCGContext *s)
     tcg_debug_assert(!s->carry_live);
 }
 
+/* As above, for places that reuse_carry_pass can extend the carry across. */
+static void assert_carry_dead_or_reused(TCGContext *s)
+{
+#ifndef TCG_TARGET_HAS_carry_reuse
+    assert_carry_dead(s);
+#endif
+}
+
 /* Liveness analysis : update the opc_arg_life array to tell if a
    given input arguments is dead. Instructions updating dead
    temporaries are removed. */
@@ -4156,7 +4164,7 @@ liveness_pass_1(TCGContext *s)
             }
             break;
         case INDEX_op_insn_start:
-            assert_carry_dead(s);
+            assert_carry_dead_or_reused(s);
             break;
         case INDEX_op_discard:
             /* mark the temporary as dead */
@@ -4173,7 +4181,11 @@ liveness_pass_1(TCGContext *s)
             opc_new = INDEX_op_mul;
             opc_new2 = INDEX_op_muluh;
         do_mul2:
-            assert_carry_dead(s);
+            if (s->carry_live) {
+                /* See reuse_carry_pass: mul would change the carry. */
+                assert_carry_dead_or_reused(s);
+                goto do_default;
+            }
             if (arg_temp(op->args[1])->state == TS_DEAD) {
                 if (arg_temp(op->args[0])->state == TS_DEAD) {
                     /* Both parts of the operation are dead.  */
@@ -4329,7 +4341,7 @@ liveness_pass_1(TCGContext *s)
                 assert_carry_dead(s);
                 la_bb_end(s, nb_globals, nb_temps);
             } else if (def->flags & TCG_OPF_SIDE_EFFECTS) {
-                assert_carry_dead(s);
+                assert_carry_dead_or_reused(s);
                 if (op_lazy_globals(s, op, def)) {
                     la_global_live(s, nb_globals);
                 } else {
@@ -4349,6 +4361,10 @@ liveness_pass_1(TCGContext *s)
             }
             if (def->flags & TCG_OPF_CARRY_OUT) {
                 s->carry_live = false;
+            }
+            if (opc == INDEX_op_addci) {
+                /* With reuse_carry_pass, a later op may want the same carry. */
+                TCGOP_FLAGS(op) = s->carry_live ? TCGOP_ADDCI_KEEPS_CARRY : 0;
             }
 
             /* Input arguments are live for preceding opcodes.  */
@@ -4404,6 +4420,88 @@ liveness_pass_1(TCGContext *s)
         op->life = arg_life;
     }
     assert_carry_dead(s);
+}
+
+/*
+ * A guest carry flag is made by "addci ca, 0, 0" and turned back into a
+ * carry by "addco unused, ca, -1".  If nothing in between changes the host
+ * carry, that still has the value of @ca, and the addco can go.
+ * This runs after liveness_pass_1 has removed the ops that are not needed,
+ * and liveness must run again if it returns true.
+ */
+static bool reuse_carry_pass(TCGContext *s)
+{
+    bool changes = false;
+#ifdef TCG_TARGET_HAS_carry_reuse
+    TCGTemp *ca = NULL;
+    TCGOp *start = NULL, *op, *next;
+
+    QTAILQ_FOREACH_SAFE(op, &s->ops, link, next) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+        TCGLifeData arg_life = op->life;
+
+        if (op->opc == INDEX_op_insn_start) {
+            continue;
+        }
+        if (op->opc == INDEX_op_addci) {
+            TCGTemp *z1 = arg_temp(op->args[1]);
+            TCGTemp *z2 = arg_temp(op->args[2]);
+
+            ca = NULL;
+            if (z1->kind == TEMP_CONST && z1->val == 0 &&
+                z2->kind == TEMP_CONST && z2->val == 0) {
+                ca = arg_temp(op->args[0]);
+                start = op;
+            }
+            continue;
+        }
+        if (!ca) {
+            continue;
+        }
+        if (op->opc == INDEX_op_addco &&
+            arg_temp(op->args[1]) == ca && IS_DEAD_ARG(0)) {
+            TCGTemp *m1 = arg_temp(op->args[2]);
+
+            if (m1->kind == TEMP_CONST &&
+                (TCGOP_TYPE(op) == TCG_TYPE_I32
+                 ? (int32_t)m1->val == -1 : m1->val == -1)) {
+                /* Only the widening multiply leaves the carry alone. */
+                while ((start = QTAILQ_NEXT(start, link)) != op) {
+                    if (start->opc == INDEX_op_mul) {
+                        TCGType type = TCGOP_TYPE(start);
+                        TCGTemp *hi = tcg_temp_new_internal(type, TEMP_EBB);
+                        TCGOp *mul2 = tcg_op_insert_after(s, start,
+                                                          INDEX_op_mulu2,
+                                                          type, 4);
+
+                        mul2->args[0] = start->args[0];
+                        mul2->args[1] = temp_arg(hi);
+                        mul2->args[2] = start->args[1];
+                        mul2->args[3] = start->args[2];
+                        tcg_temp_free_internal(hi);
+                        tcg_op_remove(s, start);
+                        start = mul2;
+                    }
+                }
+                tcg_op_remove(s, op);
+                changes = true;
+            }
+            ca = NULL;
+            continue;
+        }
+        if (!tcg_target_op_keeps_carry(s, op)) {
+            ca = NULL;
+            continue;
+        }
+        for (int i = 0; i < def->nb_oargs; i++) {
+            if (arg_temp(op->args[i]) == ca) {
+                ca = NULL;
+                break;
+            }
+        }
+    }
+#endif
+    return changes;
 }
 
 /* Liveness analysis: Convert indirect regs to direct temporaries.  */
@@ -5918,7 +6016,14 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
             const TCGOutOpAddSubCarry *out =
                 container_of(all_outop[op->opc], TCGOutOpAddSubCarry, base);
 
-            if (const_args[2]) {
+            if (op->opc == INDEX_op_addci &&
+                (TCGOP_FLAGS(op) & TCGOP_ADDCI_KEEPS_CARRY)) {
+                /*
+                 * Both inputs are 0, though maybe in registers.  Only this
+                 * form leaves the carry equal to the output.
+                 */
+                out->out_rii(s, type, new_args[0], 0, 0);
+            } else if (const_args[2]) {
                 if (const_args[1]) {
                     out->out_rii(s, type, new_args[0],
                                  new_args[1], new_args[2]);
@@ -6172,7 +6277,8 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
     }
 
     if (def->flags & TCG_OPF_CARRY_IN) {
-        s->carry_live = false;
+        s->carry_live = (op->opc == INDEX_op_addci &&
+                         (TCGOP_FLAGS(op) & TCGOP_ADDCI_KEEPS_CARRY));
     }
     if (def->flags & TCG_OPF_CARRY_OUT) {
         s->carry_live = true;
@@ -6993,6 +7099,9 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     reachable_code_pass(s);
     liveness_pass_0(s);
     liveness_pass_1(s);
+    if (reuse_carry_pass(s)) {
+        liveness_pass_1(s);
+    }
 
     if (s->nb_indirects > 0) {
         if (unlikely(qemu_loglevel_mask(CPU_LOG_TB_OP_IND)
@@ -7096,7 +7205,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             tcg_reg_alloc_dup(s, op);
             break;
         case INDEX_op_insn_start:
-            assert_carry_dead(s);
+            assert_carry_dead_or_reused(s);
             if (num_insns >= 0) {
                 size_t off = tcg_current_code_size(s);
                 s->gen_insn_end_off[num_insns] = off;
