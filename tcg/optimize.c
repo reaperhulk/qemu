@@ -119,7 +119,17 @@ static inline bool ts_is_copy(TCGTemp *ts)
 
 static TCGTemp *cmp_better_copy(TCGTemp *a, TCGTemp *b)
 {
-    return a->kind < b->kind ? b : a;
+    if (a->kind != b->kind) {
+        return a->kind < b->kind ? b : a;
+    }
+    /*
+     * Agree on one of several vector copies, which is usually the oldest,
+     * so that the moves to the others become dead.
+     */
+    if (a->type >= TCG_TYPE_V64 && temp_idx(b) < temp_idx(a)) {
+        return b;
+    }
+    return a;
 }
 
 /* Initialize and activate a temporary.  */
