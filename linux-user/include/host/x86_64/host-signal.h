@@ -44,6 +44,7 @@ static inline void host_signal_fault_regs(host_sigcontext *uc,
     for (int i = 0; i < ARRAY_SIZE(map); i++) {
         regs->reg[i] = uc->uc_mcontext.gregs[map[i]];
     }
+    regs->carry = uc->uc_mcontext.gregs[REG_EFL] & 1;
 }
 #endif
 
