@@ -4580,6 +4580,38 @@ static void xor_rotate_pass(TCGContext *s)
 }
 
 /*
+ * Tell the backend which rotates have a constant count: those can write to
+ * a register other than the input.  Let a 32-bit one read the low half of a
+ * 64-bit value where it is, rather than a copy of it.
+ */
+static void rotl_imm_pass(TCGContext *s)
+{
+#ifdef TCG_TARGET_HAS_rotl_imm
+    TCGOp *op;
+
+    if (!TCG_TARGET_HAS_rotl_imm) {
+        return;
+    }
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        TCGOp *prev;
+
+        if (op->opc != INDEX_op_rotl ||
+            arg_temp(op->args[2])->kind != TEMP_CONST) {
+            continue;
+        }
+        TCGOP_FLAGS(op) = TCGOP_ROTL_IMM;
+        prev = QTAILQ_PREV(op, link);
+        if (TCGOP_TYPE(op) == TCG_TYPE_I32 && prev &&
+            prev->opc == INDEX_op_extrl_i64_i32 &&
+            prev->args[0] == op->args[1] &&
+            arg_temp(prev->args[1])->kind != TEMP_CONST) {
+            op->args[1] = prev->args[1];
+        }
+    }
+#endif
+}
+
+/*
  * Liveness analysis: Verify the lifetime of TEMP_TB, and reduce
  * to TEMP_EBB, if possible.
  */
@@ -7269,7 +7301,12 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
         arg_ct = &args_ct[i];
         ts = arg_temp(arg);
 
-        if (ts->val_type == TEMP_VAL_CONST) {
+        /*
+         * Use an immediate rotate count also if a register holds the value:
+         * the constraints for TCGOP_ROTL_IMM rely on that.
+         */
+        if (ts->val_type == TEMP_VAL_CONST ||
+            (op->opc == INDEX_op_rotl && ts->kind == TEMP_CONST)) {
 #ifdef TCG_REG_ZERO
             if (ts->val == 0 && (arg_ct->ct & TCG_CT_REG_ZERO)) {
                 /* Hardware zero register: indicate register via non-const. */
@@ -8736,6 +8773,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     xor_rotate_pass(s);
     low_half_pass(s);
     extract_from_shifts_pass(s);
+    rotl_imm_pass(s);
     carry_from_add_pass(s);
     reachable_code_pass(s);
     liveness_pass_0(s);
