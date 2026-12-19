@@ -275,7 +275,17 @@ TCGTBCPUState ppc_get_tb_cpu_state(CPUState *cs)
     }
 #endif
 
-    return (TCGTBCPUState){ .pc = env->nip, .flags = hflags_current };
+    /*
+     * Leave cflags, which the caller sets, alone.  Were it zeroed too, the
+     * compiler could clear it together with half of cs_base.  The caller's
+     * load of cs_base would then span two stores, which a host cannot
+     * forward, and every TB lookup would stall.
+     */
+    TCGTBCPUState s;
+    s.pc = env->nip;
+    s.flags = hflags_current;
+    s.cs_base = 0;
+    return s;
 }
 #endif /* CONFIG_TCG */
 
