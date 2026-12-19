@@ -20,9 +20,11 @@
 #endif
 #include "exec/plugin-gen.h"
 #include "tcg/tcg-op-common.h"
+#include "tcg/tcg-temp-internal.h"
 #include "internal-common.h"
 #include "disas/disas.h"
 #include "tb-internal.h"
+#include "tb-jmp-cache.h"
 
 #ifndef CONFIG_USER_ONLY
 static void set_can_do_io(DisasContextBase *db, bool val)
@@ -150,6 +152,72 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
 
     /* Check for the dest on the same page as the start of the TB.  */
     return use_cross_page_goto_tb() || translator_is_same_page(db, dest);
+}
+
+void translator_lookup_and_goto_ptr_same_state(DisasContextBase *db,
+                                               TCGv_i64 pc)
+{
+#if defined(CONFIG_USER_ONLY) && HOST_LONG_BITS == 64
+    const uint32_t no_probe = CF_COUNT_MASK | CF_NO_GOTO_PTR | CF_SINGLE_STEP |
+                              CF_MEMI_ONLY | CF_USE_ICOUNT | CF_NOIRQ |
+                              CF_PCREL | CF_BP_PAGE | CF_STEP_ATOMIC;
+    const TranslationBlock *tb = db->tb;
+    uint32_t cflags = tb_cflags(tb) & ~CF_INVALID;
+
+    /*
+     * The helper also checks for breakpoints, which the generated code does
+     * not, so as for cross-page goto_tb, require that there cannot be any.
+     * A change of the cpu's cflags needs no check here: it is made by the
+     * cpu itself, outside of generated code.
+     */
+    if (!(cflags & no_probe) && !db->plugin_enabled &&
+        use_cross_page_goto_tb() &&
+        !qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
+        TCGLabel *miss = gen_new_label();
+        TCGv_i64 t = tcg_temp_ebb_new_i64();
+        TCGv_ptr p = tcg_temp_ebb_new_ptr();
+        TCGv_ptr e = tcg_temp_ebb_new_ptr();
+        uint64_t both;
+
+        QEMU_BUILD_BUG_ON(sizeof_field(CPUJumpCache, array[0]) != 16);
+        QEMU_BUILD_BUG_ON(sizeof_field(CPUJumpCache, array[0].pc) != 8);
+        QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, flags) % 8 != 0);
+        QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, cflags) !=
+                          offsetof(TranslationBlock, flags) + 4);
+
+        /* e = &jc->array[tb_jmp_cache_hash_func(pc)], less the offset */
+        tcg_gen_shri_i64(t, pc, TB_JMP_CACHE_BITS);
+        tcg_gen_xor_i64(t, t, pc);
+        tcg_gen_andi_i64(t, t, TB_JMP_CACHE_SIZE - 1);
+        tcg_gen_shli_i64(t, t, 4);
+        tcg_gen_trunc_i64_ptr(e, t);
+        tcg_gen_ld_ptr(p, tcg_env,
+                       offsetof(CPUState, tb_jmp_cache) - sizeof(CPUState));
+        tcg_gen_add_ptr(e, e, p);
+
+        /* The tests of tb_lookup(), in the same order. */
+        tcg_gen_ld_ptr(p, e, offsetof(CPUJumpCache, array[0].tb));
+        tcg_gen_brcondi_ptr(TCG_COND_EQ, p, 0, miss);
+        tcg_gen_ld_i64(t, e, offsetof(CPUJumpCache, array[0].pc));
+        tcg_gen_brcond_i64(TCG_COND_NE, t, pc, miss);
+        tcg_gen_ld_i64(t, p, offsetof(TranslationBlock, cs_base));
+        tcg_gen_brcondi_i64(TCG_COND_NE, t, tb->cs_base, miss);
+        both = HOST_BIG_ENDIAN
+               ? deposit64(cflags, 32, 32, tb->flags)
+               : deposit64(tb->flags, 32, 32, cflags);
+        tcg_gen_ld_i64(t, p, offsetof(TranslationBlock, flags));
+        tcg_gen_brcondi_i64(TCG_COND_NE, t, both, miss);
+
+        tcg_gen_ld_ptr(p, p, offsetof(TranslationBlock, tc.ptr));
+        tcg_gen_goto_ptr(p);
+
+        gen_set_label(miss);
+        tcg_temp_free_i64(t);
+        tcg_temp_free_ptr(p);
+        tcg_temp_free_ptr(e);
+    }
+#endif
+    tcg_gen_lookup_and_goto_ptr();
 }
 
 void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
