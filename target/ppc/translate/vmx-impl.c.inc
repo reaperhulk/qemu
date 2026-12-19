@@ -43,9 +43,13 @@ static void set_cpu_vsr_pair(int n, TCGv_i64 high, TCGv_i64 low)
  * VSR B.  T may be A or B.  A half that stays in place is read with its
  * whole register, whose value TCG often still has in a host register.
  */
-static void gen_vsr_merge_dw(int t, int a, bool a_high, int b, bool b_high)
+static void gen_vsr_merge_dw(DisasContext *ctx, int t, int a, bool a_high,
+                             int b, bool b_high)
 {
+    uint64_t half = ctx->vsr_half_written & (BIT_ULL(a) | BIT_ULL(b));
     TCGv_vec h, l, m;
+
+    ctx->vsr_half_written &= ~BIT_ULL(t);
 
     if (!tcg_op_supported(INDEX_op_and_vec, TCG_TYPE_V128, 0)) {
         TCGv_i64 hi = tcg_temp_new_i64();
@@ -69,6 +73,17 @@ static void gen_vsr_merge_dw(int t, int a, bool a_high, int b, bool b_high)
 
     h = tcg_temp_new_vec(TCG_TYPE_V128);
     l = tcg_temp_new_vec(TCG_TYPE_V128);
+    /*
+     * To load a register whole soon after one half was stored would stall,
+     * see set_cpu_vsr_pair: then load only the halves that are needed.
+     */
+    if (!half && tcg_op_supported(INDEX_op_merge64_vec, TCG_TYPE_V128, 0)) {
+        tcg_gen_ld_vec(h, tcg_env, vsr_full_offset(a));
+        tcg_gen_ld_vec(l, tcg_env, vsr_full_offset(b));
+        tcg_gen_merge64_vec(h, l, b_high, h, a_high);
+        tcg_gen_st_vec(h, tcg_env, vsr_full_offset(t));
+        return;
+    }
     m = tcg_temp_new_vec(TCG_TYPE_V128);
     if (a_high) {
         tcg_gen_ld_vec(h, tcg_env, vsr_full_offset(a));
@@ -1988,8 +2003,8 @@ static void gen_vsldoi(DisasContext *ctx)
     }
 
     if (sh == 8) {
-        gen_vsr_merge_dw(rD(ctx->opcode) + 32, rA(ctx->opcode) + 32, false,
-                         rB(ctx->opcode) + 32, true);
+        gen_vsr_merge_dw(ctx, rD(ctx->opcode) + 32, rA(ctx->opcode) + 32,
+                         false, rB(ctx->opcode) + 32, true);
         return;
     }
 
