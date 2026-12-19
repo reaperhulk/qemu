@@ -4062,6 +4062,104 @@ static void fold_ldst_offset_pass(TCGContext *s)
 }
 
 /*
+ * Guests without a carry flag get the carry of "add d, a, b" by comparing
+ * d with a or b, unsigned.  Take it from the host carry instead.
+ * Where the carry survives until the compare, read it there.  Otherwise
+ * read it right after the add, and keep the value in a temp.
+ */
+static void carry_from_add_pass(TCGContext *s)
+{
+#ifdef TCG_TARGET_HAS_carry_reuse
+    enum { MAX_DISTANCE = 24 };
+    TCGOp *op;
+
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        TCGOp *add = op, *next_carry = NULL;
+        bool keeps_carry = true, found = false;
+        TCGArg sum, part, zero;
+        TCGType type;
+
+        if (op->opc != INDEX_op_setcond) {
+            continue;
+        }
+        if (op->args[3] == TCG_COND_LTU) {
+            sum = op->args[1];
+            part = op->args[2];
+        } else if (op->args[3] == TCG_COND_GTU) {
+            sum = op->args[2];
+            part = op->args[1];
+        } else {
+            continue;
+        }
+        type = TCGOP_TYPE(op);
+
+        for (int i = 0; i < MAX_DISTANCE; i++) {
+            const TCGOpDef *def;
+            bool writes_part = false, writes_sum = false;
+
+            add = QTAILQ_PREV(add, link);
+            if (!add) {
+                break;
+            }
+            def = &tcg_op_defs[add->opc];
+            if (add->opc == INDEX_op_insn_start) {
+                continue;
+            }
+            if (add->opc == INDEX_op_call || add->opc == INDEX_op_set_label ||
+                (def->flags & (TCG_OPF_BB_END | TCG_OPF_BB_EXIT |
+                               TCG_OPF_COND_BRANCH))) {
+                break;
+            }
+            for (int j = 0; j < def->nb_oargs; j++) {
+                writes_sum |= add->args[j] == sum;
+                writes_part |= add->args[j] == part;
+            }
+            if (writes_sum) {
+                found = !writes_part && add->opc == INDEX_op_add &&
+                        TCGOP_TYPE(add) == type &&
+                        (add->args[1] == part || add->args[2] == part);
+                break;
+            }
+            if (writes_part) {
+                break;
+            }
+            if (def->flags & (TCG_OPF_CARRY_IN | TCG_OPF_CARRY_OUT)) {
+                next_carry = add;
+            }
+            /* Keeping the carry across mul needs the slower widening mul. */
+            if (add->opc == INDEX_op_mul ||
+                !tcg_target_op_keeps_carry(s, add)) {
+                keeps_carry = false;
+            }
+        }
+        /* The add must not change a carry that is used later. */
+        if (!found || (next_carry && (tcg_op_defs[next_carry->opc].flags &
+                                      TCG_OPF_CARRY_IN))) {
+            continue;
+        }
+
+        add->opc = INDEX_op_addco;
+        zero = temp_arg(tcg_constant_internal(type, 0));
+        if (!keeps_carry) {
+            TCGTemp *ca = tcg_temp_new_internal(type, TEMP_EBB);
+            TCGOp *addci = tcg_op_insert_after(s, add, INDEX_op_addci,
+                                               type, 3);
+
+            addci->args[0] = temp_arg(ca);
+            addci->args[1] = zero;
+            addci->args[2] = zero;
+            op->opc = INDEX_op_mov;
+            op->args[1] = temp_arg(ca);
+        } else {
+            op->opc = INDEX_op_addci;
+            op->args[1] = zero;
+            op->args[2] = zero;
+        }
+    }
+#endif
+}
+
+/*
  * Liveness analysis: Verify the lifetime of TEMP_TB, and reduce
  * to TEMP_EBB, if possible.
  */
@@ -7273,6 +7371,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 
     dead_store_pass(s);
     fold_ldst_offset_pass(s);
+    carry_from_add_pass(s);
     reachable_code_pass(s);
     liveness_pass_0(s);
     liveness_pass_1(s);
