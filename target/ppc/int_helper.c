@@ -2958,68 +2958,6 @@ void HELPER(vncipherlast)(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b)
     aesdec_ISB_ISR_AK((AESState *)r, (AESState *)a, (AESState *)b, true);
 }
 
-void HELPER(vshasigmaw)(ppc_avr_t *r,  ppc_avr_t *a, uint32_t st_six)
-{
-    int st = (st_six & 0x10) != 0;
-    int six = st_six & 0xF;
-    int i;
-
-    for (i = 0; i < ARRAY_SIZE(r->u32); i++) {
-        if (st == 0) {
-            if ((six & (0x8 >> i)) == 0) {
-                r->VsrW(i) = ror32(a->VsrW(i), 7) ^
-                             ror32(a->VsrW(i), 18) ^
-                             (a->VsrW(i) >> 3);
-            } else { /* six.bit[i] == 1 */
-                r->VsrW(i) = ror32(a->VsrW(i), 17) ^
-                             ror32(a->VsrW(i), 19) ^
-                             (a->VsrW(i) >> 10);
-            }
-        } else { /* st == 1 */
-            if ((six & (0x8 >> i)) == 0) {
-                r->VsrW(i) = ror32(a->VsrW(i), 2) ^
-                             ror32(a->VsrW(i), 13) ^
-                             ror32(a->VsrW(i), 22);
-            } else { /* six.bit[i] == 1 */
-                r->VsrW(i) = ror32(a->VsrW(i), 6) ^
-                             ror32(a->VsrW(i), 11) ^
-                             ror32(a->VsrW(i), 25);
-            }
-        }
-    }
-}
-
-void HELPER(vshasigmad)(ppc_avr_t *r,  ppc_avr_t *a, uint32_t st_six)
-{
-    int st = (st_six & 0x10) != 0;
-    int six = st_six & 0xF;
-    int i;
-
-    for (i = 0; i < ARRAY_SIZE(r->u64); i++) {
-        if (st == 0) {
-            if ((six & (0x8 >> (2 * i))) == 0) {
-                r->VsrD(i) = ror64(a->VsrD(i), 1) ^
-                             ror64(a->VsrD(i), 8) ^
-                             (a->VsrD(i) >> 7);
-            } else { /* six.bit[2*i] == 1 */
-                r->VsrD(i) = ror64(a->VsrD(i), 19) ^
-                             ror64(a->VsrD(i), 61) ^
-                             (a->VsrD(i) >> 6);
-            }
-        } else { /* st == 1 */
-            if ((six & (0x8 >> (2 * i))) == 0) {
-                r->VsrD(i) = ror64(a->VsrD(i), 28) ^
-                             ror64(a->VsrD(i), 34) ^
-                             ror64(a->VsrD(i), 39);
-            } else { /* six.bit[2*i] == 1 */
-                r->VsrD(i) = ror64(a->VsrD(i), 14) ^
-                             ror64(a->VsrD(i), 18) ^
-                             ror64(a->VsrD(i), 41);
-            }
-        }
-    }
-}
-
 void HELPER(vpermxor)(ppc_avr_t *r,  ppc_avr_t *a, ppc_avr_t *b, ppc_avr_t *c)
 {
     ppc_avr_t result;
