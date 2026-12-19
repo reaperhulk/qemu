@@ -264,6 +264,17 @@ void tcg_gen_mulu32_vec(TCGv_vec r, TCGv_vec a, TCGv_vec b)
               tcgv_vec_arg(a), tcgv_vec_arg(b));
 }
 
+void tcg_gen_merge64_vec(TCGv_vec r, TCGv_vec l, bool l_high,
+                         TCGv_vec h, bool h_high)
+{
+    TCGArg ri = tcgv_vec_arg(r);
+    TCGType type = arg_temp(ri)->base_type;
+
+    tcg_debug_assert(tcg_op_supported(INDEX_op_merge64_vec, type, 0));
+    vec_gen_4(INDEX_op_merge64_vec, type, MO_64, ri,
+              tcgv_vec_arg(l), tcgv_vec_arg(h), l_high | h_high << 1);
+}
+
 void tcg_gen_dup_i32_vec(unsigned vece, TCGv_vec r, TCGv_i32 a)
 {
     TCGArg ri = tcgv_vec_arg(r);

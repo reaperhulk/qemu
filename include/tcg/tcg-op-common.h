@@ -270,6 +270,13 @@ void tcg_gen_shufb_vec(TCGv_vec r, TCGv_vec a, TCGv_vec idx);
  * Only for hosts and types that support INDEX_op_mulu32_vec.
  */
 void tcg_gen_mulu32_vec(TCGv_vec r, TCGv_vec a, TCGv_vec b);
+/*
+ * Combine a 64-bit half of @l, the high one if @l_high, as the low half of
+ * the result with one of @h as the high half.
+ * Only for hosts and types that support INDEX_op_merge64_vec.
+ */
+void tcg_gen_merge64_vec(TCGv_vec r, TCGv_vec l, bool l_high,
+                         TCGv_vec h, bool h_high);
 QEMU_ARG_NONNULL
 void tcg_gen_dup_mem_vec(unsigned vece, TCGv_vec, TCGv_ptr, tcg_target_long);
 QEMU_ARG_NONNULL
