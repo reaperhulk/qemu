@@ -130,7 +130,44 @@ static int encode_search(TranslationBlock *tb, uint8_t *block)
         }
     }
 
+    if (tcg_lazy_globals) {
+        GByteArray *a = tcg_ctx->lazy_data;
+
+        if (unlikely(p + a->len + 8 > highwater)) {
+            return -1;
+        }
+        p = encode_sleb128(p, tcg_ctx->lazy_count);
+        memcpy(p, a->data, a->len);
+        p += a->len;
+    }
+
     return p - block;
+}
+
+void cpu_restore_lazy_globals(CPUState *cpu, uintptr_t host_pc,
+                              const uint64_t *host_regs)
+{
+    TranslationBlock *tb;
+    const uint8_t *p;
+    uint32_t n;
+
+    if (!tcg_lazy_globals ||
+        !in_code_gen_buffer((const void *)(host_pc - tcg_splitwx_diff))) {
+        return;
+    }
+    tb = tcg_tb_lookup(host_pc);
+    if (!tb || host_pc >= (uintptr_t)tb->tc.ptr + tb->tc.size) {
+        return;
+    }
+
+    /* Skip the insn_start table.  */
+    p = tb->tc.ptr + tb->tc.size;
+    for (int i = 0; i < tb->icount * (INSN_START_WORDS + 1); i++) {
+        decode_sleb128(&p);
+    }
+    n = decode_sleb128(&p);
+    tcg_restore_lazy_globals(p, n, host_pc - (uintptr_t)tb->tc.ptr,
+                             cpu_env(cpu), host_regs);
 }
 
 static int cpu_unwind_data_from_tb(TranslationBlock *tb, uintptr_t host_pc,

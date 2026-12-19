@@ -46,6 +46,19 @@ bool cpu_unwind_state_data(CPUState *cpu, uintptr_t host_pc, uint64_t *data);
 bool cpu_restore_state(CPUState *cpu, uintptr_t host_pc);
 
 /**
+ * cpu_restore_lazy_globals:
+ * @cpu: the cpu context
+ * @host_pc: the host pc of the faulting guest access
+ * @host_regs: host registers at the fault, in TCGReg order
+ *
+ * With tcg_lazy_globals, write to env the guest registers that generated
+ * code held only in host registers.  Does nothing if @host_pc is not a
+ * guest access in generated code.  Harmless if the access is then retried.
+ */
+void cpu_restore_lazy_globals(CPUState *cpu, uintptr_t host_pc,
+                              const uint64_t *host_regs);
+
+/**
  * cpu_loop_exit_noexc:
  * @cpu: the cpu context
  *
