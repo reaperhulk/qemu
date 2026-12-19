@@ -27,7 +27,7 @@
 
 #define TCG_TARGET_INSN_UNIT_SIZE  1
 
-#define TCG_TARGET_NB_REGS   32
+#define TCG_TARGET_NB_REGS   48
 #define MAX_CODE_GEN_BUFFER_SIZE  (2 * GiB)
 
 typedef enum {
@@ -66,6 +66,24 @@ typedef enum {
     TCG_REG_XMM13,
     TCG_REG_XMM14,
     TCG_REG_XMM15,
+
+    /* These need an EVEX encoding. */
+    TCG_REG_XMM16,
+    TCG_REG_XMM17,
+    TCG_REG_XMM18,
+    TCG_REG_XMM19,
+    TCG_REG_XMM20,
+    TCG_REG_XMM21,
+    TCG_REG_XMM22,
+    TCG_REG_XMM23,
+    TCG_REG_XMM24,
+    TCG_REG_XMM25,
+    TCG_REG_XMM26,
+    TCG_REG_XMM27,
+    TCG_REG_XMM28,
+    TCG_REG_XMM29,
+    TCG_REG_XMM30,
+    TCG_REG_XMM31,
 
     TCG_REG_RAX = TCG_REG_EAX,
     TCG_REG_RCX = TCG_REG_ECX,

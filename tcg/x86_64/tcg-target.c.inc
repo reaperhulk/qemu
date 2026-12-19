@@ -46,6 +46,10 @@ static const char * const tcg_target_reg_names[TCG_TARGET_NB_REGS] = {
     "%xmm0", "%xmm1", "%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7",
     "%xmm8", "%xmm9", "%xmm10", "%xmm11",
     "%xmm12", "%xmm13", "%xmm14", "%xmm15",
+    "%xmm16", "%xmm17", "%xmm18", "%xmm19",
+    "%xmm20", "%xmm21", "%xmm22", "%xmm23",
+    "%xmm24", "%xmm25", "%xmm26", "%xmm27",
+    "%xmm28", "%xmm29", "%xmm30", "%xmm31",
 };
 #endif
 
@@ -85,6 +89,23 @@ static const int tcg_target_reg_alloc_order[] = {
     TCG_REG_XMM14,
     TCG_REG_XMM15,
 #endif
+    /* Last, because EVEX is longer than VEX.  Call clobbered in each ABI. */
+    TCG_REG_XMM16,
+    TCG_REG_XMM17,
+    TCG_REG_XMM18,
+    TCG_REG_XMM19,
+    TCG_REG_XMM20,
+    TCG_REG_XMM21,
+    TCG_REG_XMM22,
+    TCG_REG_XMM23,
+    TCG_REG_XMM24,
+    TCG_REG_XMM25,
+    TCG_REG_XMM26,
+    TCG_REG_XMM27,
+    TCG_REG_XMM28,
+    TCG_REG_XMM29,
+    TCG_REG_XMM30,
+    TCG_REG_XMM31,
 };
 
 #define TCG_TMP_VEC  TCG_REG_XMM5
@@ -132,7 +153,10 @@ static TCGReg tcg_target_call_oarg_reg(TCGCallReturnKind kind, int slot)
 #define TCG_REG_L1 tcg_target_call_iarg_regs[1]
 
 #define ALL_GENERAL_REGS      0x0000ffffu
-#define ALL_VECTOR_REGS       0xffff0000u
+#define LOW_VECTOR_REGS       0xffff0000u
+#define HIGH_VECTOR_REGS      0xffff00000000ull
+#define ALL_VECTOR_REGS \
+    (LOW_VECTOR_REGS | (have_xmm32 ? HIGH_VECTOR_REGS : 0))
 #define ALL_BYTEL_REGS        ALL_GENERAL_REGS
 #define SOFTMMU_RESERVE_REGS \
     (tcg_use_softmmu ? (1 << TCG_REG_L0) | (1 << TCG_REG_L1) : 0)
@@ -634,6 +658,82 @@ static void tcg_out_vex_opc(TCGContext *s, int opc, TCGReg r, TCGReg v,
     tcg_out8(s, opc);
 }
 
+static bool is_high_vec(TCGReg r)
+{
+    return r >= TCG_REG_XMM16;
+}
+
+/*
+ * Return the EVEX form of a VEX opcode.  VEX ignores W for most insns,
+ * but EVEX needs W = 1 if the elements have 64 bits.
+ */
+static int vex_to_evex(int opc)
+{
+    switch (opc & ~(P_VEXL | P_GS)) {
+    case OPC_MOVDDUP:
+    case OPC_MOVQ_VqWq:
+    case OPC_MOVQ_WqVq:
+    case OPC_PADDQ:
+    case OPC_PMULUDQ:
+    case OPC_PSHIFTQ_Ib:
+    case OPC_PSLLQ:
+    case OPC_PSRLQ:
+    case OPC_PSUBQ:
+    case OPC_PUNPCKHQDQ:
+    case OPC_PUNPCKLQDQ:
+    case OPC_VPBROADCASTQ:
+        opc |= P_VEXW;
+        break;
+    case OPC_BLENDPS:
+    case OPC_PBLENDW:
+    case OPC_PCMPEQB:
+    case OPC_PCMPEQW:
+    case OPC_PCMPEQD:
+    case OPC_PCMPEQQ:
+    case OPC_PCMPGTB:
+    case OPC_PCMPGTW:
+    case OPC_PCMPGTD:
+    case OPC_PCMPGTQ:
+    case OPC_VPBLENDD:
+    case OPC_VPBLENDVB:
+    case OPC_VPERM2I128:
+        /* No EVEX form with the same operands. */
+        g_assert_not_reached();
+    }
+    return opc | P_EVEX;
+}
+
+/* Log2 of the unit of an 8-bit displacement in the EVEX form. */
+static int evex_disp8_shift(int opc)
+{
+    switch (opc & ~(P_VEXL | P_GS | P_EVEX)) {
+    case OPC_VPBROADCASTB:
+        return 0;
+    case OPC_VPBROADCASTW:
+        return 1;
+    case OPC_MOVD_VyEy:
+    case OPC_MOVD_EyVy:
+    case OPC_VBROADCASTSS:
+    case OPC_VPBROADCASTD:
+        return 2;
+    case OPC_MOVD_VyEy | P_VEXW:
+    case OPC_MOVD_EyVy | P_VEXW:
+    case OPC_MOVQ_VqWq | P_VEXW:
+    case OPC_MOVQ_WqVq | P_VEXW:
+    case OPC_VPBROADCASTQ | P_VEXW:
+        return 3;
+    case OPC_MOVDQA_VxWx:
+    case OPC_MOVDQA_WxVx:
+    case OPC_MOVDQU_VxWx:
+    case OPC_MOVDQU_WxVx:
+    case OPC_PSHUFD:
+        return opc & P_VEXL ? 5 : 4;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+/* For a register operand in modrm.rm, EVEX.X is bit 4 of its number. */
 static void tcg_out_evex_opc(TCGContext *s, int opc, TCGReg r, TCGReg v,
                              TCGReg rm, TCGReg index, int aaa, bool z)
 {
@@ -642,6 +742,10 @@ static void tcg_out_evex_opc(TCGContext *s, int opc, TCGReg r, TCGReg v,
     int mm, pp;
 
     tcg_debug_assert(have_avx512vl);
+
+    if (opc & P_GS) {
+        tcg_out8(s, 0x65);
+    }
 
     /* EVEX.mm */
     if (opc & P_EXT3A) {
@@ -666,13 +770,15 @@ static void tcg_out_evex_opc(TCGContext *s, int opc, TCGReg r, TCGReg v,
     }
 
     p = deposit32(p, 8, 2, mm);
+    p = deposit32(p, 12, 1, !is_high_vec(r));           /* EVEX.R' */
     p = deposit32(p, 13, 1, (rm & 8) == 0);             /* EVEX.RXB.B */
-    p = deposit32(p, 14, 1, (index & 8) == 0);          /* EVEX.RXB.X */
+    p = deposit32(p, 14, 1, (index & 8) == 0 && !is_high_vec(rm)); /* .X */
     p = deposit32(p, 15, 1, (r & 8) == 0);              /* EVEX.RXB.R */
     p = deposit32(p, 16, 2, pp);
     p = deposit32(p, 19, 4, ~v);
     p = deposit32(p, 23, 1, (opc & P_VEXW) != 0);
     p = deposit32(p, 24, 3, aaa);
+    p = deposit32(p, 27, 1, !is_high_vec(v));           /* EVEX.V' */
     p = deposit32(p, 29, 2, (opc & P_VEXL) != 0);
     p = deposit32(p, 31, 1, z);
 
@@ -683,6 +789,9 @@ static void tcg_out_evex_opc(TCGContext *s, int opc, TCGReg r, TCGReg v,
 static void tcg_out_vex_modrm(TCGContext *s, int opc, TCGReg r,
                               TCGReg v, TCGReg rm)
 {
+    if (is_high_vec(r) || is_high_vec(v) || is_high_vec(rm)) {
+        opc = vex_to_evex(opc);
+    }
     if (opc & P_EVEX) {
         tcg_out_evex_opc(s, opc, r, v, rm, 0, 0, false);
     } else {
@@ -713,11 +822,14 @@ static void tcg_out_evex_modrm_type(TCGContext *s, int opc, TCGReg r, TCGReg v,
 /* Output an opcode with a full "rm + (index<<shift) + offset" address mode.
    We handle either RM and INDEX missing with a negative value.  In 64-bit
    mode for absolute addresses, ~RM is the size of the immediate operand
-   that will follow the instruction.  */
+   that will follow the instruction.  An 8-bit displacement counts units
+   of 1 << DISP8_SHIFT bytes, which is not 0 only for EVEX.  */
 
-static void tcg_out_sib_offset(TCGContext *s, TCGReg r, TCGReg rm, TCGReg index,
-                               int shift, intptr_t offset)
+static void tcg_out_sib_offset_unit(TCGContext *s, TCGReg r, TCGReg rm,
+                                    TCGReg index, int shift, intptr_t offset,
+                                    int disp8_shift)
 {
+    intptr_t disp8 = offset >> disp8_shift;
     int mod, len;
 
     if (index == TCG_REG_NONE && rm == TCG_REG_NONE) {
@@ -755,7 +867,7 @@ static void tcg_out_sib_offset(TCGContext *s, TCGReg r, TCGReg rm, TCGReg index,
         mod = 0, len = 4, rm = 5;
     } else if (offset == 0 && LOWREGMASK(rm) != TCG_REG_EBP) {
         mod = 0, len = 0;
-    } else if (offset == (int8_t)offset) {
+    } else if (disp8 == (int8_t)disp8 && offset == disp8 << disp8_shift) {
         mod = 0x40, len = 1;
     } else {
         mod = 0x80, len = 4;
@@ -783,10 +895,16 @@ static void tcg_out_sib_offset(TCGContext *s, TCGReg r, TCGReg rm, TCGReg index,
     }
 
     if (len == 1) {
-        tcg_out8(s, offset);
+        tcg_out8(s, disp8);
     } else if (len == 4) {
         tcg_out32(s, offset);
     }
+}
+
+static void tcg_out_sib_offset(TCGContext *s, TCGReg r, TCGReg rm, TCGReg index,
+                               int shift, intptr_t offset)
+{
+    tcg_out_sib_offset_unit(s, r, rm, index, shift, offset, 0);
 }
 
 static void tcg_out_modrm_sib_offset(TCGContext *s, int opc, TCGReg r,
@@ -802,6 +920,13 @@ static void tcg_out_vex_modrm_sib_offset(TCGContext *s, int opc,
                                          TCGReg index, int shift,
                                          intptr_t offset)
 {
+    if (is_high_vec(r) || is_high_vec(v)) {
+        opc = vex_to_evex(opc);
+        tcg_out_evex_opc(s, opc, r, v, REGOR0(rm), REGOR0(index), 0, false);
+        tcg_out_sib_offset_unit(s, r, rm, index, shift, offset,
+                                evex_disp8_shift(opc));
+        return;
+    }
     tcg_out_vex_opc(s, opc, r, v, REGOR0(rm), REGOR0(index));
     tcg_out_sib_offset(s, r, rm, index, shift, offset);
 }
@@ -831,7 +956,11 @@ static inline void tcg_out_modrm_pool(TCGContext *s, int opc, int r)
 /* Output an opcode with an expected reference to the constant pool.  */
 static inline void tcg_out_vex_modrm_pool(TCGContext *s, int opc, int r)
 {
-    tcg_out_vex_opc(s, opc, r, 0, 0, 0);
+    if (is_high_vec(r)) {
+        tcg_out_evex_opc(s, vex_to_evex(opc), r, 0, 0, 0, 0, false);
+    } else {
+        tcg_out_vex_opc(s, opc, r, 0, 0, 0);
+    }
     /* Absolute for 32-bit, pc-relative for 64-bit.  */
     tcg_out8(s, LOWREGMASK(r) << 3 | 5);
     tcg_out32(s, 0);
@@ -961,6 +1090,16 @@ static bool tcg_out_dupm_vec(TCGContext *s, TCGType type, unsigned vece,
     return true;
 }
 
+static void tcg_out_ones_vec(TCGContext *s, int vex_l, TCGReg ret)
+{
+    if (is_high_vec(ret)) {
+        tcg_out_vex_modrm(s, OPC_VPTERNLOGQ + vex_l, ret, ret, ret);
+        tcg_out8(s, 0xff);
+    } else {
+        tcg_out_vex_modrm(s, OPC_PCMPEQB + vex_l, ret, ret, ret);
+    }
+}
+
 static void tcg_out_dupi_vec(TCGContext *s, TCGType type, unsigned vece,
                              TCGReg ret, int64_t arg)
 {
@@ -971,7 +1110,7 @@ static void tcg_out_dupi_vec(TCGContext *s, TCGType type, unsigned vece,
         return;
     }
     if (arg == -1) {
-        tcg_out_vex_modrm(s, OPC_PCMPEQB + vex_l, ret, ret, ret);
+        tcg_out_ones_vec(s, vex_l, ret);
         return;
     }
 
@@ -993,7 +1132,7 @@ static void tcg_out_movi_vec(TCGContext *s, TCGType type,
         return;
     }
     if (arg == -1) {
-        tcg_out_vex_modrm(s, OPC_PCMPEQB, ret, ret, ret);
+        tcg_out_ones_vec(s, 0, ret);
         return;
     }
 
@@ -3712,12 +3851,13 @@ static void tcg_out_cmp_vec(TCGContext *s, TCGType type, unsigned vece,
     /*
      * With avx512, we have a complete set of comparisons into mask.
      * Unless there's a single insn expansion for the comparision,
-     * expand via a mask in k1.
+     * expand via a mask in k1.  The single insn has no EVEX form.
      */
     if ((vece <= MO_16 ? have_avx512bw : have_avx512dq)
-        && cond != TCG_COND_EQ
-        && cond != TCG_COND_LT
-        && cond != TCG_COND_GT) {
+        && ((cond != TCG_COND_EQ
+             && cond != TCG_COND_LT
+             && cond != TCG_COND_GT)
+            || is_high_vec(v0) || is_high_vec(v1) || is_high_vec(v2))) {
         tcg_out_cmp_vec_k1(s, type, vece, v1, v2, cond);
         tcg_out_k1_to_vec(s, type, vece, v0);
         return;
@@ -4177,15 +4317,18 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_sars_vec:
     case INDEX_op_cmp_vec:
     case INDEX_op_x86_shufps_vec:
-    case INDEX_op_x86_blend_vec:
     case INDEX_op_x86_packss_vec:
     case INDEX_op_x86_packus_vec:
-    case INDEX_op_x86_vperm2i128_vec:
     case INDEX_op_x86_punpckl_vec:
     case INDEX_op_x86_punpckh_vec:
     case INDEX_op_x86_vpshldi_vec:
     case INDEX_op_x86_vgf2p8affineqb_vec:
         return C_O1_I2(x, x, x);
+
+    case INDEX_op_x86_blend_vec:
+    case INDEX_op_x86_vperm2i128_vec:
+        /* These have no EVEX form. */
+        return C_O1_I2(v, v, v);
 
     case INDEX_op_abs_vec:
     case INDEX_op_dup_vec:
