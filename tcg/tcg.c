@@ -353,6 +353,8 @@ static void tcg_out_label(TCGContext *s, TCGLabel *l)
     tcg_debug_assert(!l->has_value);
     l->has_value = 1;
     l->u.value_ptr = tcg_splitwx_to_rx(s->code_ptr);
+    /* Other paths arrive here with other flags. */
+    s->setcond_cf_ptr = NULL;
 }
 
 TCGLabel *gen_new_label(void)
@@ -7019,6 +7021,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     s->carry_live = false;
     s->reg_use_clock = 0;
     memset(s->reg_last_use, 0, sizeof(s->reg_last_use));
+    s->setcond_cf_ptr = NULL;
     QTAILQ_FOREACH(op, &s->ops, link) {
         TCGOpcode opc = op->opc;
 

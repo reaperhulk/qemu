@@ -1613,6 +1613,22 @@ static void tcg_out_setcond(TCGContext *s, TCGType type, TCGCond cond,
     case TCG_COND_LTU:
     do_ltu:
         /*
+         * With a separate output register, SETCC is one cycle faster
+         * than SBB+NEG, which matters for chains of carries.
+         */
+        if (!neg && dest != arg1 && (const_arg2 || dest != arg2)) {
+            tgen_arithr(s, ARITH_XOR, dest, dest);
+            tcg_out_cmp(s, TCG_COND_LTU, arg1, arg2, const_arg2, cmp_rexw);
+            tcg_out_modrm(s, OPC_SETCC | (inv ? JCC_JAE : JCC_JB), 0, dest);
+            if (!inv) {
+                /* CF still equals dest; see tcg_out_add_carry. */
+                s->setcond_cf_ptr = s->code_ptr;
+                s->setcond_cf_reg = dest;
+            }
+            return;
+        }
+
+        /*
          * Relying on the carry bit, use SBB to produce -1 if LTU, 0 if GEU.
          * We can then use NEG or INC to produce the desired result.
          * This is always smaller than the SETCC expansion.
@@ -1688,7 +1704,7 @@ static void tgen_setcondi(TCGContext *s, TCGType type, TCGCond cond,
 }
 
 static const TCGOutOpSetcond outop_setcond = {
-    .base.static_constraint = C_O1_I2(q, r, reT),
+    .base.static_constraint = C_N1_I2(q, r, reT),
     .out_rrr = tgen_setcond,
     .out_rri = tgen_setcondi,
 };
@@ -2435,10 +2451,37 @@ void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
 }
 
 
+/*
+ * If the previous insn left a carry both in CF and, as 0 or 1, in one of
+ * the addends, add CF itself.  This does not wait for the SETCC.
+ */
+static bool tcg_out_add_carry(TCGContext *s, TCGType type,
+                              TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    if (s->code_ptr != s->setcond_cf_ptr || a1 == a2) {
+        return false;
+    }
+    if (a1 == s->setcond_cf_reg) {
+        a1 = a2;
+    } else if (a2 != s->setcond_cf_reg) {
+        return false;
+    }
+    /* MOV does not change the flags. */
+    tcg_out_mov(s, type, a0, a1);
+    tgen_arithi(s, ARITH_ADC + rexw, a0, 0, true);
+    return true;
+}
+
 static void tgen_add(TCGContext *s, TCGType type,
                      TCGReg a0, TCGReg a1, TCGReg a2)
 {
     int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    if (tcg_out_add_carry(s, type, a0, a1, a2)) {
+        return;
+    }
 
     if (a0 == a1) {
         tgen_arithr(s, ARITH_ADD + rexw, a0, a2);

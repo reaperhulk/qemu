@@ -433,6 +433,10 @@ struct TCGContext {
      */
     bool carry_live;
 
+    /* For backend use: the host carry flag holds setcond_cf_reg here. */
+    const void *setcond_cf_ptr;
+    int setcond_cf_reg;
+
     GHashTable *const_table[TCG_TYPE_COUNT];
     TCGTempSet free_temps[TCG_TYPE_COUNT];
     TCGTemp temps[TCG_MAX_TEMPS]; /* globals first, temps after */
