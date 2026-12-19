@@ -47,7 +47,7 @@ static void gen_vsr_merge_dw(int t, int a, bool a_high, int b, bool b_high)
 {
     TCGv_vec h, l, m;
 
-    if (!tcg_can_emit_vec_op(INDEX_op_and_vec, TCG_TYPE_V128, MO_64)) {
+    if (!tcg_op_supported(INDEX_op_and_vec, TCG_TYPE_V128, 0)) {
         TCGv_i64 hi = tcg_temp_new_i64();
         TCGv_i64 lo = tcg_temp_new_i64();
 
