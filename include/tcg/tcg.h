@@ -335,6 +335,9 @@ struct TCGOp {
     /* Lifetime data of the operands.  */
     TCGLifeData life;
 
+    /* Guest load or store: 1 + index in fault_recipes, or 0. */
+    uint32_t fault_recipe;
+
     /* Next and previous opcodes.  */
     QTAILQ_ENTRY(TCGOp) link;
 
@@ -373,7 +376,19 @@ static inline TCGRegSet output_pref(const TCGOp *op, unsigned i)
 /* The host registers at a fault that may hold globals, by TCGReg. */
 typedef struct TCGFaultRegs {
     tcg_target_ulong reg[TCG_TARGET_NB_FAULT_REGS];
+    bool carry;
 } TCGFaultRegs;
+
+/*
+ * How to compute, if a guest load or store faults, globals that only a
+ * fault can make visible and that generated code therefore does not compute.
+ */
+typedef struct TCGFaultRecipe {
+    TCGTemp *carry;          /* global that is the host carry, or NULL */
+    bool carry_dies;         /* nothing after the access needs the carry */
+    TCGTemp *xor_out;        /* global that is the XOR of xor_in, or NULL */
+    TCGTemp *xor_in[3];      /* the third one may be NULL */
+} TCGFaultRecipe;
 #endif
 
 struct TCGContext {
@@ -486,6 +501,8 @@ struct TCGContext {
     uint32_t lazy_end;
     bool lazy_const;     /* a global may be TEMP_VAL_CONST */
     uint32_t lazy_regs[TCG_TARGET_NB_FAULT_REGS];
+    TCGFaultRecipe *fault_recipes;
+    uint32_t nb_fault_recipes;
 #endif
 
     /* Exit to translator on overflow. */
