@@ -3895,6 +3895,7 @@ static bool op_lazy_globals(TCGContext *s, const TCGOp *op,
  * base + const, where the backend can encode that.  The offset is kept in
  * the high half of the MemOpIdx argument.  If nothing else uses @tmp,
  * liveness then deletes the add.
+ * Also find the accesses that should load into a vector register.
  */
 static void fold_ldst_offset_pass(TCGContext *s)
 {
@@ -3910,6 +3911,23 @@ static void fold_ldst_offset_pass(TCGContext *s)
         TCGOp *prev;
         TCGTemp *ofs;
 
+#ifdef TCG_TARGET_HAS_qemu_ld_to_vec
+        if (op->opc == INDEX_op_pair_vec) {
+            /* Load the halves straight into vector registers. */
+            prev = op;
+            for (int i = 0; i < 4 && (prev = QTAILQ_PREV(prev, link)); i++) {
+                if (prev->opc == INDEX_op_qemu_ld &&
+                    TCGOP_TYPE(prev) == TCG_TYPE_I64 &&
+                    (prev->args[0] == op->args[1] ||
+                     prev->args[0] == op->args[2]) &&
+                    !op_call_clobber(s, prev, &tcg_op_defs[prev->opc]) &&
+                    tcg_target_qemu_ld_to_vec(s, get_memop(prev->args[2]))) {
+                    TCGOP_FLAGS(prev) |= TCGOP_QEMU_LD_TO_VEC;
+                }
+            }
+            continue;
+        }
+#endif
         if (op->opc != INDEX_op_qemu_ld && op->opc != INDEX_op_qemu_st) {
             continue;
         }
