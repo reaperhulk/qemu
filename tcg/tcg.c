@@ -4182,6 +4182,151 @@ static void carry_from_add_pass(TCGContext *s)
 }
 
 /*
+ * Guests with 64-bit registers extend the result of 32-bit arithmetic, and
+ * then often use only the low half of it.  Let such uses take the value from
+ * before the extension, so that they do not wait for it.
+ */
+static void low_half_pass(TCGContext *s)
+{
+    enum { NEED_NONE, NEED_LOW, NEED_ALL };
+    /* A use of input 1 only, or of inputs 1 and 2, as 32-bit values. */
+    enum { LOW_1 = 1, LOW_2 = 2 };
+    int nb_temps = s->nb_temps;
+    uint8_t *need;
+    struct {
+        TCGTemp *src;
+        uint32_t src_version;
+        uint32_t version;
+    } *info;
+    uint32_t start = 1, now = 1;
+    bool any = false;
+    TCGOp *op;
+
+    if (TCG_TARGET_REG_BITS != 64) {
+        return;
+    }
+    need = tcg_malloc(nb_temps);
+    memset(need, NEED_NONE, nb_temps);
+
+    /* Find the temps of which only the low half is used, and the uses. */
+    QTAILQ_FOREACH_REVERSE(op, &s->ops, link) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+        int nb_oargs = def->nb_oargs, nb_iargs = def->nb_iargs;
+        unsigned low = 0;
+        bool out_low = false;
+
+        op->life = 0;
+        if (op->opc == INDEX_op_insn_start || op->opc == INDEX_op_discard) {
+            continue;
+        }
+        if (op->opc == INDEX_op_call) {
+            nb_oargs = TCGOP_CALLO(op);
+            nb_iargs = TCGOP_CALLI(op);
+        } else if (nb_oargs == 1) {
+            TCGTemp *ts = arg_temp(op->args[0]);
+
+            out_low = ts->kind == TEMP_EBB && need[temp_idx(ts)] == NEED_LOW;
+        }
+        for (int i = 0; i < nb_oargs; i++) {
+            if (op->args[i]) {
+                need[temp_idx(arg_temp(op->args[i]))] = NEED_NONE;
+            }
+        }
+        switch (op->opc) {
+        case INDEX_op_extrl_i64_i32:
+            low = LOW_1;
+            break;
+        case INDEX_op_extract:
+        case INDEX_op_sextract:
+            if (TCGOP_TYPE(op) == TCG_TYPE_I64 &&
+                op->args[2] + op->args[3] <= 32) {
+                low = LOW_1;
+            }
+            break;
+        case INDEX_op_add:
+        case INDEX_op_sub:
+        case INDEX_op_mul:
+        case INDEX_op_and:
+        case INDEX_op_or:
+        case INDEX_op_xor:
+            if (TCGOP_TYPE(op) == TCG_TYPE_I64 && out_low) {
+                low = LOW_1 | LOW_2;
+            }
+            break;
+        case INDEX_op_shl:
+            if (TCGOP_TYPE(op) == TCG_TYPE_I64 && out_low) {
+                low = LOW_1;
+            }
+            break;
+        default:
+            break;
+        }
+        op->life = low;
+        any |= low != 0;
+        for (int i = 0; i < nb_iargs; i++) {
+            TCGArg arg = op->args[nb_oargs + i];
+
+            if (arg) {
+                uint8_t *n = &need[temp_idx(arg_temp(arg))];
+
+                *n = MAX(*n, low & (1 << i) ? NEED_LOW : NEED_ALL);
+            }
+        }
+    }
+    if (!any) {
+        return;
+    }
+
+    info = tcg_malloc(sizeof(*info) * nb_temps);
+    memset(info, 0, sizeof(*info) * nb_temps);
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+        TCGTemp *src = NULL;
+        unsigned low = op->life;
+
+        op->life = 0;
+        if (op->opc == INDEX_op_insn_start || op->opc == INDEX_op_discard) {
+            continue;
+        }
+        if (op->opc == INDEX_op_call || op->opc == INDEX_op_set_label ||
+            (def->flags & (TCG_OPF_BB_END | TCG_OPF_COND_BRANCH))) {
+            /* Forget everything. */
+            start = ++now;
+            continue;
+        }
+        for (int i = 0; i < 2; i++) {
+            if (low & (1 << i)) {
+                int idx = temp_idx(arg_temp(op->args[1 + i]));
+
+                if (info[idx].src && info[idx].version >= start &&
+                    info[temp_idx(info[idx].src)].version ==
+                    info[idx].src_version) {
+                    op->args[1 + i] = temp_arg(info[idx].src);
+                }
+            }
+        }
+        if ((op->opc == INDEX_op_extract || op->opc == INDEX_op_sextract) &&
+            TCGOP_TYPE(op) == TCG_TYPE_I64 &&
+            op->args[2] == 0 && op->args[3] == 32 &&
+            op->args[0] != op->args[1]) {
+            src = arg_temp(op->args[1]);
+        }
+        for (int i = 0; i < def->nb_oargs; i++) {
+            int idx = temp_idx(arg_temp(op->args[i]));
+
+            info[idx].version = ++now;
+            info[idx].src = NULL;
+        }
+        if (src) {
+            int idx = temp_idx(arg_temp(op->args[0]));
+
+            info[idx].src = src;
+            info[idx].src_version = info[temp_idx(src)].version;
+        }
+    }
+}
+
+/*
  * "shl t, x, b; shr d, t, c" with b <= c extracts bits from x.  Do that
  * before the shl, which may overwrite x, so that d does not wait for it.
  */
@@ -8545,6 +8690,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     dead_store_pass(s);
     fold_ldst_offset_pass(s);
     xor_rotate_pass(s);
+    low_half_pass(s);
     extract_from_shifts_pass(s);
     carry_from_add_pass(s);
     reachable_code_pass(s);
