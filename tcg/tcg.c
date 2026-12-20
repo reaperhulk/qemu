@@ -4027,6 +4027,208 @@ static bool op_lazy_globals(TCGContext *s, const TCGOp *op,
 }
 
 /*
+ * Guest code with few registers keeps values on its stack.  If a TB loads
+ * 32 bits soon after it has stored them, at the same offset from the same
+ * register, and no store in between may have changed them, take the value
+ * from a host register.  This saves the latency of the store and the load.
+ * It does not pay off for loads much later, or that only repeat a load.
+ *
+ * This may reorder the load with earlier ones, so it is only for guests with
+ * a weak memory model, and no barrier may be in between.  The load cannot
+ * fault, as the store did not.
+ */
+#ifdef TCG_TARGET_HAS_guest_slots
+typedef struct GuestSlot {
+    TCGTemp *base;      /* NULL if unused */
+    uint32_t base_gen;
+    int32_t ofs;
+    MemOp opc;
+    TCGTemp *val;       /* has the value, if at generation val_gen */
+    uint32_t val_gen;
+    TCGTemp *copy;      /* has the value too, if not NULL */
+    TCGOp *def;         /* the store */
+    int pos;            /* the position of the store */
+    int from;           /* the position of the store or last use of @copy */
+} GuestSlot;
+
+static bool guest_slot_overlap(const GuestSlot *e, int32_t ofs, unsigned size)
+{
+    /* The same page may be mapped more than once. */
+    uint32_t d = (ofs - e->ofs) & 0xfff;
+
+    return d < 4 || d > 0x1000 - size;
+}
+
+static void guest_slot_mov(TCGOp *mov, TCGArg dst, TCGArg src)
+{
+    mov->args[0] = dst;
+    mov->args[1] = src;
+}
+
+/* Return a temp with the value of @e at @pos, or NULL. */
+static TCGTemp *guest_slot_value(TCGContext *s, GuestSlot *e, int pos,
+                                 const uint32_t *gen, uint8_t *copies)
+{
+    enum { MAX_COPIES = 8 };
+
+    if (gen[temp_idx(e->val)] == e->val_gen) {
+        return e->val;
+    }
+    for (int i = e->from; i < pos; i++) {
+        if (copies[i] >= MAX_COPIES) {
+            return NULL;
+        }
+    }
+    if (!e->copy) {
+        if (s->nb_temps >= TCG_MAX_TEMPS - 64) {
+            return NULL;
+        }
+        e->copy = tcg_temp_new_internal(TCG_TYPE_I32, TEMP_EBB);
+        guest_slot_mov(tcg_op_insert_before(s, e->def, INDEX_op_mov,
+                                            TCG_TYPE_I32, 2),
+                       temp_arg(e->copy), e->def->args[0]);
+    }
+    for (int i = e->from; i < pos; i++) {
+        copies[i]++;
+    }
+    e->from = pos;
+    return e->copy;
+}
+#endif
+
+static void guest_slot_pass(TCGContext *s)
+{
+#ifdef TCG_TARGET_HAS_guest_slots
+    enum { MAX_SLOTS = 64, MAX_DISTANCE = 200 };
+    const MemOp align_mask = MO_AMASK | MO_ALIGN_TLB_ONLY;
+    GuestSlot slot[MAX_SLOTS];
+    int nb_slots = 0, next_slot = 0, pos = 0;
+    uint32_t *gen;
+    uint8_t *copies;
+    TCGOp *op, *next;
+
+    if (tcg_use_softmmu || s->addr_type != TCG_TYPE_I32 || s->guest_mo ||
+        s->loop_op || s->plugin_tb) {
+        return;
+    }
+
+    /* The number of writes to each temp so far. */
+    gen = tcg_malloc(sizeof(*gen) * s->nb_temps);
+    memset(gen, 0, sizeof(*gen) * s->nb_temps);
+    /* The number of copies that are live at each position. */
+    copies = tcg_malloc(s->nb_ops + 1);
+    memset(copies, 0, s->nb_ops + 1);
+
+    QTAILQ_FOREACH_SAFE(op, &s->ops, link, next) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+        int nb_o = def->nb_oargs;
+        bool is_ld = false;
+
+        pos++;
+        switch (op->opc) {
+        case INDEX_op_insn_start:
+            continue;
+        case INDEX_op_discard:
+            nb_o = 1;
+            break;
+        case INDEX_op_call:
+            nb_o = TCGOP_CALLO(op);
+            if (!(tcg_call_flags(op) & TCG_CALL_NO_SIDE_EFFECTS)) {
+                nb_slots = 0;
+            }
+            if (!(tcg_call_flags(op) & (TCG_CALL_NO_WRITE_GLOBALS |
+                                        TCG_CALL_NO_READ_GLOBALS))) {
+                for (int i = 0; i < s->nb_globals; i++) {
+                    gen[i]++;
+                }
+            }
+            break;
+
+        case INDEX_op_qemu_ld:
+            is_ld = true;
+            /* fall through */
+        case INDEX_op_qemu_st:
+        case INDEX_op_qemu_st2:
+        {
+            int a = op->opc == INDEX_op_qemu_st2 ? 2 : 1;
+            TCGTemp *base = arg_temp(op->args[a]);
+            uint32_t base_gen = gen[temp_idx(base)];
+            uint64_t oi = op->args[a + 1];
+            MemOp opc = get_memop(oi);
+            int32_t ofs = oi >> 32;
+            bool word = (opc & MO_SIZE) == MO_32 &&
+                        TCGOP_TYPE(op) == TCG_TYPE_I32;
+            TCGTemp *val = NULL;
+
+            for (int i = 0; i < nb_slots; i++) {
+                GuestSlot *e = &slot[i];
+                bool same = e->base == base && e->base_gen == base_gen;
+
+                if (!e->base) {
+                    continue;
+                }
+                if (!is_ld) {
+                    if (!same || guest_slot_overlap(e, ofs, memop_size(opc))) {
+                        e->base = NULL;
+                    }
+                } else if (same && word && e->ofs == ofs &&
+                           !((e->opc ^ opc) & MO_BSWAP) &&
+                           memop_alignment_bits(opc) <=
+                           memop_alignment_bits(e->opc) &&
+                           pos - e->pos <= MAX_DISTANCE) {
+                    val = guest_slot_value(s, e, pos, gen, copies);
+                    break;
+                }
+            }
+            if (val) {
+                guest_slot_mov(tcg_op_insert_before(s, op, INDEX_op_mov,
+                                                    TCG_TYPE_I32, 2),
+                               op->args[0], temp_arg(val));
+                gen[temp_idx(arg_temp(op->args[0]))]++;
+                tcg_op_remove(s, op);
+                continue;
+            }
+            if (!is_ld && word) {
+                TCGTemp *src = arg_temp(op->args[0]);
+                int i = nb_slots < MAX_SLOTS ? nb_slots++
+                                             : next_slot++ % MAX_SLOTS;
+
+                slot[i] = (GuestSlot){
+                    .base = base, .base_gen = base_gen, .ofs = ofs,
+                    .opc = opc & (align_mask | MO_BSWAP | MO_SIZE),
+                    .val = src, .val_gen = gen[temp_idx(src)],
+                    .def = op, .pos = pos, .from = pos,
+                };
+            }
+            break;
+        }
+
+        case INDEX_op_qemu_ld2:
+            break;
+
+        case INDEX_op_mb:
+        case INDEX_op_set_label:
+        case INDEX_op_qemu_cmpxchg:
+        case INDEX_op_qemu_xadd:
+            nb_slots = 0;
+            break;
+
+        default:
+            if ((def->flags & TCG_OPF_BB_END) &&
+                !(def->flags & TCG_OPF_COND_BRANCH)) {
+                nb_slots = 0;
+            }
+            break;
+        }
+
+        for (int i = 0; i < nb_o; i++) {
+            gen[temp_idx(arg_temp(op->args[i]))]++;
+        }
+    }
+#endif
+}
+
+/*
  * A TB that jumps to its own start normally stores the guest registers that
  * it has changed, jumps, and loads them again.  Keep them in host registers
  * instead: INDEX_op_loop_head loads them, and INDEX_op_loop_back moves them
@@ -9742,6 +9944,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     rotl_imm_pass(s);
     carry_from_add_pass(s);
     fold_inputs_pass(s);
+    guest_slot_pass(s);
     reachable_code_pass(s);
     loop_pass(s);
     liveness_pass_0(s);
