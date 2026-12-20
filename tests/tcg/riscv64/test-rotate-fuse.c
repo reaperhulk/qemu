@@ -1,10 +1,10 @@
 /*
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * The translator fuses "slli; srli; or" (and its mirror and compressed
- * forms) into one rotate.  Check every shift amount and register pattern
+ * TCG computes the result of "slli; srli; or" (and its mirror and compressed
+ * forms) with a rotate.  Check every shift amount and register pattern
  * against a bit-by-bit reference that uses no immediate shifts, and check
- * the near-misses that must not be fused.
+ * the near-misses that are not rotates.
  */
 #include <stdint.h>
 #include <stdio.h>
