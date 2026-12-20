@@ -25,7 +25,6 @@
 #define TCG_TARGET_HAS_madd
 #define TCG_TARGET_HAS_sub_flags
 #define TCG_TARGET_HAS_guest_slots
-#define TCG_TARGET_HAS_mul_rows
 
 /* With CASAL and LDADDAL; see gen_inline_cmpxchg. */
 #define TCG_TARGET_HAS_qemu_cmpxchg_op

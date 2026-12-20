@@ -1,9 +1,9 @@
 /*
  * Test the inner loop of a Montgomery multiplication that does two rows of
- * both products at once, for which there is a special translation.
+ * both products at once.
  *
- * The same loop with a nop does not get that, and must do the same in all
- * cases: buffers that overlap, accesses that fault, and interrupting signals.
+ * The same loop with a nop must do the same in all cases: buffers that
+ * overlap, accesses that fault, and interrupting signals.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
