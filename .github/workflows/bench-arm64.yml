@@ -16,7 +16,7 @@ jobs:
         include:
           - {name: rel3, full: "cd1782ce9950776c195860896f2caf837f7aaee8"}
           - {name: main, full: "1d0c5c2d01713615c46f9db5c0507b4a2a4aa48f"}
-          - {name: new, full: "d04a8999a5f2ae2199ab9e45c1379d4140c22d67"}
+          - {name: new, full: "441aed9295e4f69c5e45206daec59f00046984d5"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     env:
       WYCHEPROOF_ROOT: ${{ github.workspace }}/wycheproof
     steps:
@@ -88,6 +88,5 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with: {path: vg/guest, name: guest}
       - run: |
-          sudo apt-get -qq update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends libc6-armhf-cross gcc
-          for l in rsa dsa; do gcc -O1 -w -o $l b/bench/bench_$l.c && echo "LOOP $l $(grep -m1 'CPU part' /proc/cpuinfo)" && ./$l; done
+          sudo apt-get -qq update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends libc6-armhf-cross libgcc-s1-armhf-cross
           cd vg && chmod +x qemu/* guest/* && python3 ../b/bench/bench.py rel3,main,new
