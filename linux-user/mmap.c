@@ -29,6 +29,8 @@
 #include "user-mmap.h"
 #include "target_mman.h"
 #include "qemu/interval-tree.h"
+#include "qemu/madvise.h"
+#include "qemu/units.h"
 
 #ifdef TARGET_ARM
 #include "target/arm/cpu-features.h"
@@ -960,6 +962,9 @@ static abi_long target_mmap__locked(abi_ulong start, abi_ulong len,
     }
 }
 
+/* Private anonymous mappings of at least this size ask for huge pages. */
+#define LARGE_ANON_SIZE  (8 * MiB)
+
 /* NOTE: all the constants are the HOST ones */
 abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
                      int flags, int fd, off_t offset)
@@ -1006,6 +1011,18 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
 
     ret = target_mmap__locked(start, len, target_prot, flags,
                               page_flags, fd, offset);
+
+    /*
+     * Large blocks of private memory are for tables that the guest will use
+     * in any order.  Huge pages make that faster and avoid most page faults;
+     * the guest cannot tell.  Leave out reservations, which stay mostly empty.
+     */
+    if (ret != -1 && len >= LARGE_ANON_SIZE
+        && (flags & (MAP_TYPE | MAP_ANONYMOUS | MAP_NORESERVE))
+           == (MAP_PRIVATE | MAP_ANONYMOUS)
+        && (target_prot & PROT_WRITE)) {
+        qemu_madvise(g2h_untagged(ret), len, QEMU_MADV_HUGEPAGE);
+    }
 
     mmap_unlock();
 
