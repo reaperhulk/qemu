@@ -4034,8 +4034,10 @@ static bool op_lazy_globals(TCGContext *s, const TCGOp *op,
  * It does not pay off for loads much later, or that only repeat a load.
  *
  * This may reorder the load with earlier ones, so it is only for guests with
- * a weak memory model, and no barrier may be in between.  The load cannot
- * fault, as the store did not.
+ * a weak memory model, and no barrier may be in between.  Even those do not
+ * let a load see an older value than an earlier load from the same address,
+ * which may have seen another thread's store.  So no load in between may be
+ * from that address either.  The load cannot fault, as the store did not.
  */
 #ifdef TCG_TARGET_HAS_guest_slots
 typedef struct GuestSlot {
@@ -4193,6 +4195,16 @@ static void guest_slot_pass(TCGContext *s)
                 tcg_op_remove(s, op);
                 continue;
             }
+            if (is_ld) {
+                for (int i = 0; i < nb_slots; i++) {
+                    GuestSlot *e = &slot[i];
+
+                    if (e->base != base || e->base_gen != base_gen ||
+                        guest_slot_overlap(e, ofs, memop_size(opc))) {
+                        e->base = NULL;
+                    }
+                }
+            }
             if (!is_ld && word) {
                 TCGTemp *src = arg_temp(op->args[0]);
                 int i = nb_slots < MAX_SLOTS ? nb_slots++
@@ -4209,8 +4221,6 @@ static void guest_slot_pass(TCGContext *s)
         }
 
         case INDEX_op_qemu_ld2:
-            break;
-
         case INDEX_op_mb:
         case INDEX_op_set_label:
         case INDEX_op_qemu_cmpxchg:
