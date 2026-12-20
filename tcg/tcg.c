@@ -5148,6 +5148,18 @@ static void fold_inputs_pass(TCGContext *s)
 #endif
 }
 
+#ifdef TCG_TARGET_HAS_carry_reuse
+/* Whether the host carry can stay across @op without a cost. */
+static bool op_keeps_carry(TCGContext *s, const TCGOp *op)
+{
+    if (op->opc == INDEX_op_mul && !TCG_TARGET_MUL_KEEPS_CARRY) {
+        /* This would need the slower widening multiply. */
+        return false;
+    }
+    return tcg_target_op_keeps_carry(s, op);
+}
+#endif
+
 /*
  * Guests without a carry flag get the carry of "add d, a, b" by comparing
  * d with a or b, unsigned.  Take it from the host carry instead.
@@ -5213,9 +5225,7 @@ static void carry_from_add_pass(TCGContext *s)
             if (def->flags & (TCG_OPF_CARRY_IN | TCG_OPF_CARRY_OUT)) {
                 next_carry = add;
             }
-            /* Keeping the carry across mul needs the slower widening mul. */
-            if (add->opc == INDEX_op_mul ||
-                !tcg_target_op_keeps_carry(s, add)) {
+            if (!op_keeps_carry(s, add)) {
                 keeps_carry = false;
             }
         }
@@ -5958,6 +5968,7 @@ liveness_pass_1(TCGContext *s)
     TCGOp *op, *op_prev;
     TCGRegSet *prefs;
 
+    s->has_addci = false;
     prefs = tcg_malloc(sizeof(TCGRegSet) * nb_temps);
     for (int i = 0; i < nb_temps; ++i) {
         s->temps[i].state_ptr = prefs + i;
@@ -6305,9 +6316,11 @@ liveness_pass_1(TCGContext *s)
                 s->carry_live = false;
             }
             if (opc == INDEX_op_addci) {
+                s->has_addci = true;
                 /* With reuse_carry_pass, a later op may want the same carry. */
                 TCGOP_FLAGS(op) = s->carry_live ? TCGOP_ADDCI_KEEPS_CARRY : 0;
                 tcg_debug_assert(!s->carry_live ||
+                                 TCG_TARGET_ADDCI_KEEPS_CARRY ||
                                  (arg_temp(op->args[1])->kind == TEMP_CONST &&
                                   arg_temp(op->args[1])->val == 0 &&
                                   arg_temp(op->args[2])->kind == TEMP_CONST &&
@@ -6557,7 +6570,8 @@ static bool reuse_carry_pass(TCGContext *s)
                  ? (int32_t)m1->val == -1 : m1->val == -1)) {
                 /* Only the widening multiply leaves the carry alone. */
                 while ((start = QTAILQ_NEXT(start, link)) != op) {
-                    if (start->opc == INDEX_op_mul) {
+                    if (start->opc == INDEX_op_mul &&
+                        !TCG_TARGET_MUL_KEEPS_CARRY) {
                         TCGType type = TCGOP_TYPE(start);
                         TCGTemp *hi = tcg_temp_new_internal(type, TEMP_EBB);
                         TCGOp *mul2 = tcg_op_insert_after(s, start,
@@ -6704,9 +6718,10 @@ static bool add_carry_pass(TCGContext *s)
 
     QTAILQ_FOREACH(op, &s->ops, link) {
         TCGOp *add = op;
+        TCGType type;
         TCGArg ca;
 
-        if (op->opc != INDEX_op_addci || TCGOP_TYPE(op) != TCG_TYPE_I64 ||
+        if (op->opc != INDEX_op_addci ||
             arg_temp(op->args[1])->kind != TEMP_CONST ||
             arg_temp(op->args[1])->val != 0 ||
             op->args[1] != op->args[2]) {
@@ -6716,30 +6731,47 @@ static bool add_carry_pass(TCGContext *s)
             changes = true;
             continue;
         }
+        type = TCGOP_TYPE(op);
         ca = op->args[0];
         while ((add = QTAILQ_NEXT(add, link)) != NULL) {
             const TCGOpDef *def = &tcg_op_defs[add->opc];
             bool writes = false;
 
-            if (add->opc == INDEX_op_insn_start) {
+            if (add->opc == INDEX_op_insn_start ||
+                add->opc == INDEX_op_discard) {
                 continue;
             }
-            if (add->opc == INDEX_op_add && TCGOP_TYPE(add) == TCG_TYPE_I64 &&
+            if (add->opc == INDEX_op_add && TCGOP_TYPE(add) == type &&
                 (add->args[1] == ca) != (add->args[2] == ca)) {
-                TCGArg x = add->args[1] == ca ? add->args[2] : add->args[1];
+                int i = add->args[1] == ca ? 2 : 1;
+                TCGArg x = add->args[i], y = op->args[1];
+                TCGOp *prev = QTAILQ_PREV(add, link);
 
                 if (arg_temp(x)->kind != TEMP_CONST &&
-                    !carry_used_after(add)) {
+                    (TCG_TARGET_ADDCI_KEEPS_CARRY ||
+                     !carry_used_after(add))) {
+                    /* Often this is "add x, a, b; add d, x, ca". */
+                    if (prev->opc == INDEX_op_add &&
+                        TCGOP_TYPE(prev) == type && prev->args[0] == x &&
+                        arg_temp(x)->kind == TEMP_EBB &&
+                        (add->args[0] == x ||
+                         (add->life & (DEAD_ARG << i))) &&
+                        prev->args[1] != ca && prev->args[2] != ca &&
+                        arg_temp(prev->args[1])->kind != TEMP_CONST &&
+                        arg_temp(prev->args[2])->kind != TEMP_CONST) {
+                        x = prev->args[1];
+                        y = prev->args[2];
+                        tcg_op_remove(s, prev);
+                    }
                     add->opc = INDEX_op_addci;
                     add->args[1] = x;
-                    add->args[2] = op->args[1];
+                    add->args[2] = y;
                     TCGOP_FLAGS(add) = 0;
                     changes = true;
                 }
                 break;
             }
-            if (add->opc == INDEX_op_mul ||
-                !tcg_target_op_keeps_carry(s, add)) {
+            if (!op_keeps_carry(s, add)) {
                 break;
             }
             for (int i = 0; i < def->nb_oargs; i++) {
@@ -6873,7 +6905,8 @@ static bool carry_at_fault(TCGContext *s, TCGOp *op)
             discard_instead(s, op);
             return true;
         case G_FAULT:
-            if (!valid || n == MAX_RECIPE_USES ||
+            /* The alignment check of @q itself may change the carry. */
+            if (!valid || n == MAX_RECIPE_USES || !op_keeps_carry(s, q) ||
                 (r && (r->carry || r->xor_in[0] == g || r->xor_in[1] == g ||
                        r->xor_in[2] == g))) {
                 return false;
@@ -6886,8 +6919,7 @@ static bool carry_at_fault(TCGContext *s, TCGOp *op)
             }
             break;
         }
-        /* MUL would have to become MULU2, see reuse_carry_pass. */
-        if (q->opc == INDEX_op_mul || !tcg_target_op_keeps_carry(s, q)) {
+        if (!op_keeps_carry(s, q)) {
             valid = false;
         }
     }
@@ -6895,14 +6927,52 @@ static bool carry_at_fault(TCGContext *s, TCGOp *op)
 }
 
 /*
- * @op is "xor g, a, b", maybe after "xor a, c, d": see if it is enough to
- * compute g at faults, from inputs that are live anyway or from copies.
+ * Is @op the end of "xor g, d, a; xor t, a, b; andc g, g, t"?  That is the
+ * signed overflow of the 32-bit addition d = a + b.  If so, set @in to d, a, b.
+ */
+static bool op_is_add_overflow(const TCGOp *op, TCGTemp *in[3])
+{
+    const TCGOp *x2 = QTAILQ_PREV(op, link);
+    const TCGOp *x1 = x2 ? QTAILQ_PREV(x2, link) : NULL;
+    TCGArg g = op->args[0], t = op->args[2];
+
+    if (op->opc != INDEX_op_andc || TCGOP_TYPE(op) != TCG_TYPE_I32 ||
+        op->args[1] != g || t == g || arg_temp(t)->kind != TEMP_EBB ||
+        !(op->life & (DEAD_ARG << 2)) ||
+        !x1 || x1->opc != INDEX_op_xor || TCGOP_TYPE(x1) != TCG_TYPE_I32 ||
+        x1->args[0] != g ||
+        x2->opc != INDEX_op_xor || TCGOP_TYPE(x2) != TCG_TYPE_I32 ||
+        x2->args[0] != t) {
+        return false;
+    }
+    for (int i = 1; i <= 2; i++) {
+        for (int j = 1; j <= 2; j++) {
+            TCGArg d = x1->args[3 - i], a = x1->args[i], b = x2->args[3 - j];
+
+            if (a == x2->args[j] && a != g && b != g && d != g &&
+                a != t && b != t && d != t) {
+                in[0] = arg_temp(d);
+                in[1] = arg_temp(a);
+                in[2] = arg_temp(b);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/*
+ * @op is "xor g, a, b", maybe after "xor a, c, d", or as above: see if it is
+ * enough to compute g at faults, from inputs that are live anyway or from
+ * copies.
  */
 static bool xor_at_fault(TCGContext *s, TCGOp *op, TCGTemp *copy[3],
                          TCGOp *copy_end[3])
 {
     TCGTemp *g = arg_temp(op->args[0]);
     TCGTemp *in[3] = { arg_temp(op->args[1]), arg_temp(op->args[2]) };
+    TCGType type = TCGOP_TYPE(op);
+    bool overflow = op->opc == INDEX_op_andc;
     TCGTemp *value[3], *alt[3] = { };
     TCGOp *use[MAX_RECIPE_USES], *q = op;
     TCGTemp *from[MAX_RECIPE_USES][3];
@@ -6911,7 +6981,13 @@ static bool xor_at_fault(TCGContext *s, TCGOp *op, TCGTemp *copy[3],
     bool drop_prev = false;
     int n = 0, nb_in = 2;
 
-    if (prev && prev->opc == INDEX_op_xor && in[0] != in[1] &&
+    if (overflow) {
+        if (!op_is_add_overflow(op, in)) {
+            return false;
+        }
+        nb_in = 3;
+        drop_prev = true;
+    } else if (prev && prev->opc == INDEX_op_xor && in[0] != in[1] &&
         TCGOP_TYPE(prev) == TCG_TYPE_I64) {
         for (int i = 0; i < 2; i++) {
             if (arg_temp(prev->args[0]) == in[i] &&
@@ -6990,7 +7066,7 @@ static bool xor_at_fault(TCGContext *s, TCGOp *op, TCGTemp *copy[3],
         return false;
     }
     for (int i = 0; i < nb_in; i++) {
-        if (last[i] && copy_end[i]) {
+        if (last[i] && (copy_end[i] || (copy[i] && copy[i]->type != type))) {
             /* The last copy is still in use. */
             return false;
         }
@@ -7006,16 +7082,15 @@ static bool xor_at_fault(TCGContext *s, TCGOp *op, TCGTemp *copy[3],
         if (!ts) {
             /* Do not take a free temp, which other ops here may use. */
             ts = tcg_temp_alloc(s);
-            ts->base_type = ts->type = TCG_TYPE_I64;
+            ts->base_type = ts->type = type;
             ts->temp_allocated = 1;
             ts->kind = TEMP_EBB;
             copy[i] = ts;
         }
-        mov = tcg_op_insert_before(s, op, INDEX_op_mov, TCG_TYPE_I64, 2);
+        mov = tcg_op_insert_before(s, op, INDEX_op_mov, type, 2);
         mov->args[0] = temp_arg(ts);
         mov->args[1] = temp_arg(value[i]);
-        end = tcg_op_insert_after(s, last[i], INDEX_op_discard,
-                                  TCG_TYPE_I64, 1);
+        end = tcg_op_insert_after(s, last[i], INDEX_op_discard, type, 1);
         end->args[0] = temp_arg(ts);
         copy_end[i] = end;
         for (int j = 0; j < n; j++) {
@@ -7028,9 +7103,13 @@ static bool xor_at_fault(TCGContext *s, TCGOp *op, TCGTemp *copy[3],
         TCGFaultRecipe *r = get_fault_recipe(s, use[j]);
 
         r->xor_out = g;
+        r->overflow = overflow;
         for (int i = 0; i < nb_in; i++) {
             r->xor_in[i] = from[j][i];
         }
+    }
+    if (overflow) {
+        tcg_op_remove(s, QTAILQ_PREV(prev, link));
     }
     if (drop_prev) {
         tcg_op_remove(s, prev);
@@ -7048,11 +7127,12 @@ static bool arg_is_zero(TCGArg arg)
 /*
  * A flag that the next insns overwrite still has to be right if a guest load
  * or store in between faults.  Where the flag is the XOR of values that are
- * still around, or the host carry, leave it to tcg_restore_lazy_globals().
+ * still around, or the overflow of their sum, or the host carry, leave it to
+ * tcg_restore_lazy_globals().
  * Liveness must run again after a pass that returns true.
  *
  * Look only at XORs that follow the computation of a carry flag.  Run this
- * before reuse_carry_pass, as XOR changes the host carry.
+ * before reuse_carry_pass, as XOR changes the carry of some hosts.
  */
 static bool xor_at_fault_pass(TCGContext *s)
 {
@@ -7062,8 +7142,6 @@ static bool xor_at_fault_pass(TCGContext *s)
     bool after_carry = false;
     bool changes = false;
 
-    s->fault_recipes = NULL;
-    s->nb_fault_recipes = 0;
     if (!tcg_lazy_globals || s->nb_indirects) {
         return false;
     }
@@ -7088,6 +7166,12 @@ static bool xor_at_fault_pass(TCGContext *s)
                 changes |= xor_at_fault(s, op, copy, copy_end);
             }
             break;
+        case INDEX_op_andc:
+            if (after_carry && TCGOP_TYPE(op) == TCG_TYPE_I32 &&
+                arg_temp(op->args[0])->kind == TEMP_GLOBAL) {
+                changes |= xor_at_fault(s, op, copy, copy_end);
+            }
+            break;
         default:
             break;
         }
@@ -7105,7 +7189,7 @@ static bool carry_at_fault_pass(TCGContext *s)
         return false;
     }
     QTAILQ_FOREACH_SAFE(op, &s->ops, link, next) {
-        if (op->opc == INDEX_op_addci && TCGOP_TYPE(op) == TCG_TYPE_I64 &&
+        if (op->opc == INDEX_op_addci &&
             arg_temp(op->args[0])->kind == TEMP_GLOBAL &&
             arg_is_zero(op->args[1]) && arg_is_zero(op->args[2])) {
             changes |= carry_at_fault(s, op);
@@ -7915,14 +7999,15 @@ static uint32_t lazy_get_uleb128(const uint8_t **pp)
 /*
  * A TCGFaultRecipe with the inputs where they are at the access: the value
  * of host register @reg if @kind is LAZY_IN_REG, the 8 bytes at that address
- * plus @val if it is LAZY_IN_MEM, or @val itself.
+ * plus @val if it is LAZY_IN_MEM, 4 if it is LAZY_IN_MEM32, or @val itself.
  */
 typedef struct LazyRecipe {
-    uint32_t carry;         /* 1 + offset in env, or 0 */
-    uint32_t xor_out;       /* 1 + offset in env, or 0 */
+    uint32_t carry;         /* LAZY_REG, or 0 */
+    uint32_t xor_out;       /* LAZY_REG, or 0 */
+    bool overflow;
     uint32_t nb_in;
     struct {
-        enum { LAZY_IN_CONST, LAZY_IN_REG, LAZY_IN_MEM } kind;
+        enum { LAZY_IN_CONST, LAZY_IN_REG, LAZY_IN_MEM, LAZY_IN_MEM32 } kind;
         uint32_t reg;
         uint64_t val;
     } in[3];
@@ -7930,7 +8015,7 @@ typedef struct LazyRecipe {
 
 static void lazy_put_recipe(GByteArray *a, const LazyRecipe *r)
 {
-    lazy_put_uleb128(a, r->nb_in * 2 + (r->carry != 0));
+    lazy_put_uleb128(a, r->nb_in * 4 + r->overflow * 2 + (r->carry != 0));
     if (r->carry) {
         lazy_put_uleb128(a, r->carry);
     }
@@ -7950,7 +8035,7 @@ static void lazy_get_recipe(const uint8_t **pp, LazyRecipe *r)
 {
     uint32_t val = lazy_get_uleb128(pp);
 
-    *r = (LazyRecipe) { .nb_in = val / 2 };
+    *r = (LazyRecipe) { .nb_in = val / 4, .overflow = val & 2 };
     if (val & 1) {
         r->carry = lazy_get_uleb128(pp);
     }
@@ -7968,31 +8053,51 @@ static void lazy_get_recipe(const uint8_t **pp, LazyRecipe *r)
     }
 }
 
+static void lazy_write(void *env, uint32_t lazy_reg, uint64_t val)
+{
+    void *dst = env + LAZY_REG_OFS(lazy_reg);
+
+    if (LAZY_REG_IS64(lazy_reg)) {
+        *(uint64_t *)dst = val;
+    } else {
+        *(uint32_t *)dst = val;
+    }
+}
+
 /* Before any register is written to env, as an input may be there. */
 static void lazy_run_recipe(const LazyRecipe *r, void *env,
                             const TCGFaultRegs *host)
 {
-    uint64_t val = 0;
+    uint64_t in[3] = { }, val;
 
     for (int i = 0; i < r->nb_in; i++) {
+        uintptr_t addr = host->reg[r->in[i].reg] + r->in[i].val;
+
         switch (r->in[i].kind) {
         case LAZY_IN_CONST:
-            val ^= r->in[i].val;
+            in[i] = r->in[i].val;
             break;
         case LAZY_IN_REG:
-            val ^= host->reg[r->in[i].reg];
+            in[i] = host->reg[r->in[i].reg];
             break;
         case LAZY_IN_MEM:
-            val ^= *(uint64_t *)(uintptr_t)(host->reg[r->in[i].reg] +
-                                            r->in[i].val);
+            in[i] = *(uint64_t *)addr;
+            break;
+        case LAZY_IN_MEM32:
+            in[i] = *(uint32_t *)addr;
             break;
         }
     }
+    if (r->overflow) {
+        val = (in[0] ^ in[1]) & ~(in[1] ^ in[2]);
+    } else {
+        val = in[0] ^ in[1] ^ in[2];
+    }
     if (r->nb_in) {
-        *(uint64_t *)(env + r->xor_out - 1) = val;
+        lazy_write(env, r->xor_out, val);
     }
     if (r->carry) {
-        *(uint64_t *)(env + r->carry - 1) = host->carry;
+        lazy_write(env, r->carry, host->carry);
     }
 }
 
@@ -8008,12 +8113,15 @@ static void tcg_find_recipe(TCGContext *s, const TCGOp *op, LazyRecipe *out)
     r = &s->fault_recipes[op->fault_recipe - 1];
     if (r->carry) {
         tcg_debug_assert(s->carry_live);
-        out->carry = r->carry->mem_offset + 1;
+        out->carry = LAZY_REG(r->carry->mem_offset,
+                              r->carry->type == TCG_TYPE_I64);
     }
     if (!r->xor_out) {
         return;
     }
-    out->xor_out = r->xor_out->mem_offset + 1;
+    out->xor_out = LAZY_REG(r->xor_out->mem_offset,
+                            r->xor_out->type == TCG_TYPE_I64);
+    out->overflow = r->overflow;
     for (int i = 0; i < ARRAY_SIZE(r->xor_in) && r->xor_in[i]; i++) {
         const TCGTemp *ts = r->xor_in[i];
 
@@ -8039,7 +8147,8 @@ static void tcg_find_recipe(TCGContext *s, const TCGOp *op, LazyRecipe *out)
             /* fall through */
         case TEMP_VAL_MEM:
             g_assert(ts->mem_base->reg < TCG_TARGET_NB_FAULT_REGS);
-            out->in[i].kind = LAZY_IN_MEM;
+            out->in[i].kind = ts->type == TCG_TYPE_I64 ? LAZY_IN_MEM
+                                                       : LAZY_IN_MEM32;
             out->in[i].reg = ts->mem_base->reg;
             out->in[i].val = ts->mem_offset;
             break;
@@ -8181,13 +8290,7 @@ void tcg_restore_lazy_globals(const uint8_t *p, uint32_t n, uint32_t off,
             lazy_run_recipe(&recipe, env, host);
             for (int r = 0; r < TCG_TARGET_NB_FAULT_REGS; r++) {
                 if (regs[r]) {
-                    void *dst = env + LAZY_REG_OFS(regs[r]);
-
-                    if (LAZY_REG_IS64(regs[r])) {
-                        *(uint64_t *)dst = host->reg[r];
-                    } else {
-                        *(uint32_t *)dst = host->reg[r];
-                    }
+                    lazy_write(env, regs[r], host->reg[r]);
                 }
             }
             return;
@@ -9217,7 +9320,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
             const TCGOutOpAddSubCarry *out =
                 container_of(all_outop[op->opc], TCGOutOpAddSubCarry, base);
 
-            if (op->opc == INDEX_op_addci &&
+            if (op->opc == INDEX_op_addci && !TCG_TARGET_ADDCI_KEEPS_CARRY &&
                 (TCGOP_FLAGS(op) & TCGOP_ADDCI_KEEPS_CARRY)) {
                 /*
                  * Both inputs are 0, though maybe in registers.  Only this
@@ -10364,10 +10467,14 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     liveness_pass_0(s);
     liveness_pass_1(s);
     ca_changes = mul_pair_pass(s);
-    ca_changes |= xor_at_fault_pass(s);
-    ca_changes |= reuse_carry_pass(s);
-    ca_changes |= add_carry_pass(s);
-    ca_changes |= carry_at_fault_pass(s);
+    s->fault_recipes = NULL;
+    s->nb_fault_recipes = 0;
+    if (s->has_addci) {
+        ca_changes |= xor_at_fault_pass(s);
+        ca_changes |= reuse_carry_pass(s);
+        ca_changes |= add_carry_pass(s);
+        ca_changes |= carry_at_fault_pass(s);
+    }
     ca_changes |= sub_flags_pass(s);
     if (ca_changes) {
         liveness_pass_1(s);

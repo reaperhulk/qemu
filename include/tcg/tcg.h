@@ -406,6 +406,7 @@ typedef struct TCGFaultRecipe {
     TCGTemp *carry;          /* global that is the host carry, or NULL */
     bool carry_dies;         /* nothing after the access needs the carry */
     TCGTemp *xor_out;        /* global that is the XOR of xor_in, or NULL */
+    bool overflow;           /* or rather that of xor_in[0] = [1] + [2] */
     TCGTemp *xor_in[3];      /* the third one may be NULL */
 } TCGFaultRecipe;
 #endif
@@ -503,6 +504,7 @@ struct TCGContext {
      * carry-using opcodes like addco+addci.
      */
     bool carry_live;
+    bool has_addci;             /* set by liveness_pass_1 */
 
     /* For backend use: the host carry flag holds setcond_cf_reg here. */
     const void *setcond_cf_ptr;

@@ -110,6 +110,95 @@ static void test_faults(void)
     munmap(m, 2 * page);
 }
 
+/*
+ * Flags that the next insns overwrite must still be right at a fault in
+ * between.  Set r2 = a, r3 = b, r4 = c, run @set, which leaves the flags of
+ * x + y (+ carry) with result d, maybe change registers with @change, and do
+ * the access.  What follows overwrites all flags, so that only the fault can
+ * see them.
+ */
+static uint32_t add_flags(uint32_t x, uint32_t y, int carry)
+{
+    uint64_t sum = (uint64_t)x + y + carry;
+    uint32_t d = sum;
+
+    return (d >> 31) << 3 | (d == 0) << 2 | (sum >> 32) << 1 |
+           ((d ^ x) & ~(x ^ y)) >> 31;
+}
+
+#define FLAGS1(base, set, change, insn, want_sig, flags) do {           \
+        if (!sigsetjmp(jb, 1)) {                                        \
+            register uint32_t r0 asm("r0") = (base);                    \
+            register uint32_t r2 asm("r2") = a;                         \
+            register uint32_t r3 asm("r3") = b;                         \
+            register uint32_t r4 asm("r4") = c;                         \
+            asm volatile(set "\n\t" change "\n\t" insn "\n\t"           \
+                         "adc r5, r3, r4\n\t"                           \
+                         "adds r5, r2, r4\n\tadcs r5, r3, r4\n\t"       \
+                         : "+r"(r0), "+r"(r2), "+r"(r3), "+r"(r4)       \
+                         : : "r1", "r5", "r6", "r7", "r8", "cc",        \
+                           "memory");                                   \
+            printf("line %d: no fault\n", __LINE__);                    \
+            errors++;                                                   \
+        } else {                                                        \
+            check("signal", got.sig, want_sig, __LINE__);               \
+            check("flags", got.cpsr >> 28, flags, __LINE__);            \
+        }                                                               \
+    } while (0)
+
+/* A load, a store, and accesses with an alignment check that fails or not. */
+#define FLAGS(set, change, flags) do {                                  \
+        FLAGS1(end, set, change, "ldr r1, [r0]", SIGSEGV, flags);       \
+        FLAGS1(end, set, change, "strb r4, [r0, #1]", SIGSEGV, flags);  \
+        FLAGS1(end, set, change, "ldrex r1, [r0]", SIGSEGV, flags);     \
+        FLAGS1(ok + 2, set, change, "ldrex r1, [r0]", SIGBUS, flags);   \
+        FLAGS1(ok + 2, set, change, "ldrd r6, r7, [r0]", SIGBUS, flags); \
+        FLAGS1(ok + 2, set, change, "strd r6, r7, [r0]", SIGBUS, flags); \
+        FLAGS1(end - 4, set, change,                                    \
+               "ldr r1, [r0]\n\tldr r1, [r0, #4]", SIGSEGV, flags);     \
+        FLAGS1(end - 4, set, change,                                    \
+               "ldrex r1, [r0]\n\tldr r1, [r0, #4]", SIGSEGV, flags);   \
+    } while (0)
+
+static void test_flags(void)
+{
+    static const uint32_t val[] = {
+        0, 1, 0x7fffffff, 0x80000000, 0x80000001, 0xffffffff, 0x12345678,
+    };
+    const int nb = sizeof(val) / sizeof(val[0]);
+    long page = sysconf(_SC_PAGESIZE);
+    uint8_t *m = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint32_t ok = (uintptr_t)m, end = ok + page;
+
+    assert(m != MAP_FAILED);
+    assert(mprotect(m + page, page, PROT_NONE) == 0);
+
+    for (int i = 0; i < nb * nb; i++) {
+        uint32_t a = val[i / nb], b = val[i % nb], c = val[(i + 3) % nb];
+
+        FLAGS("adds r5, r2, r3", "", add_flags(a, b, 0));
+        FLAGS("adds r2, r2, r3", "", add_flags(a, b, 0));
+        FLAGS("adds r3, r2, r3", "", add_flags(a, b, 0));
+        FLAGS("adds r2, r2, r2", "", add_flags(a, a, 0));
+        FLAGS("adds r5, r2, #1", "", add_flags(a, 1, 0));
+        /* The inputs and the result go away before the access. */
+        FLAGS("adds r5, r2, r3", "mov r5, r4\n\tmov r2, r4\n\tmov r3, r4",
+              add_flags(a, b, 0));
+        FLAGS("adds r2, r2, r3", "adc r3, r3, r4\n\tmov r2, #0",
+              add_flags(a, b, 0));
+        FLAGS("adds r2, r2, r3", "mul r3, r4, r4\n\teor r2, r2, r4, ror #7",
+              add_flags(a, b, 0));
+        /* Two that set flags in a row. */
+        FLAGS("adds r2, r2, r3\n\tadcs r3, r3, r4", "",
+              add_flags(b, c, ((uint64_t)a + b) >> 32));
+        FLAGS("subs r2, r2, r3", "", add_flags(a, ~b, 1));
+        FLAGS("subs r2, r2, r3\n\tsbcs r3, r3, r4", "",
+              add_flags(b, ~c, a >= b));
+    }
+    munmap(m, 2 * page);
+}
+
 /* Return 0x1000 + x in ARM, 0x2000 + x in Thumb, by the same pattern. */
 asm(".text\n.syntax unified\n"
     ".balign 4\n.arm\n.type f_arm,%function\n"
@@ -221,6 +310,7 @@ int main(void)
     test_mul();
     test_switch();
     test_faults();
+    test_flags();
     test_atomic();
     /* Again, now that this process has had threads. */
     test_faults();
