@@ -1371,120 +1371,6 @@ static void gen_goto_ptr(void)
     tcg_gen_lookup_and_goto_ptr();
 }
 
-/* Load an instruction and return it in the standard little-endian order */
-static uint32_t arm_ldl_code(CPUARMState *env, DisasContextBase *s,
-                             uint32_t addr, bool sctlr_b)
-{
-    return translator_ldl_end(env, s, addr, sctlr_b ? MO_BE : MO_LE);
-}
-
-#ifdef CONFIG_USER_ONLY
-/*
- * Look for the inner loop of a Montgomery multiplication with UMAAL that does
- * two rows of both products at once, and tell TCG about it.
- */
-static void gen_mul_rows(DisasContext *s)
-{
-    /* Register fields are 0 here, and checked below. */
-    static const uint32_t code[25] = {
-        0xe5900008, 0xe5900008, 0xe0400090, 0xe5900008, 0xe0400090,
-        0xe5900004, 0xe0400090, 0xe5900004, 0xe0400090, 0xe5800000,
-        0xe590000c, 0xe590000c, 0xe0400090, 0xe590000c, 0xe0400090,
-        0xe5900008, 0xe0400090, 0xe5900008, 0xe0400090, 0xe5800004,
-        0xe2800008, 0xe2800008, 0xe2800008, 0xe2500002, 0x1affffe6,
-    };
-    CPUARMState *env = cpu_env(tcg_ctx->cpu);
-    uint32_t w[25], pc = s->base.pc_first, seen = 0;
-    int t, p[2], c[4], m[4], n, x, y;
-    TCGMulRows rows = { .ofs = { 8, 8, 4, 4 } };
-
-    if (s->thumb || s->be_data != MO_LE || s->align_mem ||
-        s->pc_curr != pc + 24 * 4 || s->base.num_insns != 25) {
-        return;
-    }
-    for (int i = 0; i < 25; i++) {
-        uint32_t regs = i == 24 ? 0 : 0x000ff000;
-
-        if ((code[i] & 0x0fc000f0) == 0x00400090) {
-            regs = 0x000fff0f;
-        }
-        w[i] = arm_ldl_code(env, &s->base, pc + i * 4, s->sctlr_b);
-        if ((w[i] & ~regs) != code[i]) {
-            return;
-        }
-    }
-
-    t = extract32(w[0], 16, 4);
-    x = extract32(w[0], 12, 4);
-    p[0] = extract32(w[1], 16, 4);
-    y = extract32(w[1], 12, 4);
-    p[1] = extract32(w[3], 16, 4);
-    n = extract32(w[23], 16, 4);
-    for (int i = 0; i < 4; i++) {
-        c[i] = extract32(w[2 + 2 * i], 16, 4);
-        m[i] = extract32(w[2 + 2 * i], 8, 4);
-        if (m[i] == y) {
-            m[i] = extract32(w[2 + 2 * i], 0, 4);
-        }
-    }
-
-    /* Now compare with what the insns must be for these registers. */
-    for (int j = 0; j < 2; j++) {
-        const uint32_t *v = w + j * 10;
-
-        if (extract32(v[0], 12, 8) != (t << 4 | x) ||
-            extract32(v[9], 12, 8) != (t << 4 | x)) {
-            return;
-        }
-        for (int i = 0; i < 4; i++) {
-            uint32_t ld = v[1 + 2 * i], mul = v[2 + 2 * i];
-            int rn = extract32(mul, 0, 4), rm = extract32(mul, 8, 4);
-
-            if (extract32(ld, 12, 8) != (p[i & 1] << 4 | y) ||
-                extract32(mul, 12, 8) != (c[i] << 4 | x) ||
-                !((rn == y && rm == m[i]) || (rn == m[i] && rm == y))) {
-                return;
-            }
-        }
-    }
-    if (extract32(w[20], 12, 8) != t * 0x11 ||
-        extract32(w[21], 12, 8) != p[0] * 0x11 ||
-        extract32(w[22], 12, 8) != p[1] * 0x11 ||
-        extract32(w[23], 12, 8) != n * 0x11) {
-        return;
-    }
-
-    /* All registers differ, and none is the pc. */
-    {
-        int all[] = { t, x, y, p[0], p[1], n, c[0], c[1], c[2], c[3],
-                      m[0], m[1], m[2], m[3] };
-
-        for (int i = 0; i < ARRAY_SIZE(all); i++) {
-            if (all[i] == 15 || (seen & (1u << all[i]))) {
-                return;
-            }
-            seen |= 1u << all[i];
-        }
-    }
-
-    rows.t = tcgv_i32_temp(cpu_R[t]);
-    rows.x = tcgv_i32_temp(cpu_R[x]);
-    rows.y = tcgv_i32_temp(cpu_R[y]);
-    rows.n = tcgv_i32_temp(cpu_R[n]);
-    for (int i = 0; i < 4; i++) {
-        rows.p[i] = tcgv_i32_temp(cpu_R[p[i & 1]]);
-        rows.c[i] = tcgv_i32_temp(cpu_R[c[i]]);
-        rows.m[i] = tcgv_i32_temp(cpu_R[m[i]]);
-    }
-    /* The flags of "subs n, n, #2", if it neither borrows nor overflows. */
-    rows.equal_n[0] = tcgv_i32_temp(cpu_NF);
-    rows.equal_n[1] = tcgv_i32_temp(cpu_ZF);
-    rows.one = tcgv_i32_temp(cpu_CF);
-    rows.zero = tcgv_i32_temp(cpu_VF);
-    tcg_gen_mul_rows(&rows);
-}
-#endif
-
 /* This will end the TB but doesn't guarantee we'll return to
  * cpu_loop_exec. Any live exit_requests will be processed as we
  * enter the next TB.
@@ -1499,9 +1385,6 @@ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
         if ((uint32_t)(s->pc_curr + diff) == s->base.pc_first &&
             !s->base.plugin_enabled && !s->loop_unsafe) {
             tcg_gen_loop_back();
-#ifdef CONFIG_USER_ONLY
-            gen_mul_rows(s);
-#endif
         }
         /*
          * For pcrel, the pc must always be up-to-date on entry to
@@ -6823,6 +6706,13 @@ static void arm_post_translate_insn(DisasContext *dc)
         gen_set_label(dc->condlabel.label);
         dc->condjmp = 0;
     }
+}
+
+/* Load an instruction and return it in the standard little-endian order */
+static uint32_t arm_ldl_code(CPUARMState *env, DisasContextBase *s,
+                             uint32_t addr, bool sctlr_b)
+{
+    return translator_ldl_end(env, s, addr, sctlr_b ? MO_BE : MO_LE);
 }
 
 #ifdef CONFIG_USER_ONLY

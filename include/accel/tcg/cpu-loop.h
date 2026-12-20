@@ -48,16 +48,6 @@ bool cpu_restore_state(CPUState *cpu, uintptr_t host_pc);
 struct TCGFaultRegs;
 
 /**
- * cpu_fast_loop_resume:
- * @host_pc: the host pc of a fault
- *
- * Return where to go on if the fault is in code that runs several iterations
- * of a guest loop at once, or 0.  The fault is then to be ignored: the code
- * there repeats the access one guest insn at a time.
- */
-uintptr_t cpu_fast_loop_resume(uintptr_t host_pc);
-
-/**
  * cpu_restore_lazy_globals:
  * @cpu: the cpu context
  * @host_pc: the host pc of the faulting guest access

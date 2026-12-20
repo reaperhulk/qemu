@@ -410,27 +410,6 @@ typedef struct TCGFaultRecipe {
 } TCGFaultRecipe;
 #endif
 
-/*
- * A loop over rows of 32-bit words, which does in each iteration
- *     for (j = 0; j < 2; j++) {
- *         x = t[2 + j];
- *         for (i = 0; i < 4; i++) {
- *             y = p[i][ofs[i] + j];
- *             c[i]:x = y * m[i] + x + c[i];
- *         }
- *         t[j] = x;
- *     }
- *     t += 2;  p[0] += 2;  p[1] += 2;  n -= 2;
- * where p[2] is p[0] and p[3] is p[1], and repeats if n is not 0.
- * All are globals, and the loop writes no others than these and the ones
- * in equal_n, set to n, and zero and one, set to these values.
- */
-typedef struct TCGMulRows {
-    TCGTemp *t, *p[4], *m[4], *c[4], *n, *x, *y;
-    TCGTemp *equal_n[2], *zero, *one;
-    int ofs[4];         /* in bytes */
-} TCGMulRows;
-
 struct TCGContext {
     uintptr_t pool_cur, pool_end;
     TCGPool *pool_first, *pool_current, *pool_first_large;
@@ -497,9 +476,6 @@ struct TCGContext {
         bool save;              /* save @save_reg if the loop ends */
         TCGReg save_reg;
     } loop_regs[TCG_TARGET_NB_REGS];
-    /* Set if the loop multiplies and adds rows of words. */
-    bool has_mul_rows;
-    TCGMulRows mul_rows;
 #endif
 
 #ifdef CONFIG_PLUGIN
