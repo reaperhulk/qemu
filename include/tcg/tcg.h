@@ -393,7 +393,9 @@ typedef struct TCGFaultRegs {
  * 0, or the last iteration set the flags of "a - b", where a is the 32-bit
  * global at TCG_LOOP_CMP_A in env, plus b if TCG_LOOP_CMP_WROTE_A, and b is
  * the global at offset TCG_LOOP_CMP_B, or TCG_LOOP_CMP_B itself if
- * TCG_LOOP_CMP_CONST.
+ * TCG_LOOP_CMP_CONST.  With TCG_TARGET_HAS_loop_turn_reg it may stay 0, and
+ * the fault handler sets it if a register shows that this is not the first
+ * iteration.
  */
 #define TCG_LOOP_CMP_VALID      1
 #define TCG_LOOP_CMP_WROTE_A    2
@@ -472,6 +474,13 @@ struct TCGContext {
         int n, z, c, v;         /* index in temps */
         intptr_t offset;        /* in env, of a uint32_t TCG_LOOP_CMP_* */
     } loop_cmp;
+    /*
+     * If not 0, the loop does not store this TCG_LOOP_CMP_*.  It applies if
+     * loop_turn_reg, which is for nothing else then, is not negative as a
+     * 32-bit number: that is so in all iterations but the first.
+     */
+    uint32_t loop_turn_cmp;
+    TCGReg loop_turn_reg;
     int nb_loop_regs;
     struct {
         TCGTemp *ts;

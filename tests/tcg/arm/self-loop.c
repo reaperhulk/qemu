@@ -28,15 +28,19 @@ asm(".pushsection .text\n.arm\n.balign 64\n.type spin,%function\n"
     "eor r0, r3, r4\n eor r0, r0, r5\n eor r0, r0, r6\n str r2, [r1]\n"
     "pop {r4-r8, pc}\n.popsection\n");
 
-/* Load words until @n are done or a load faults, with Z clear and V set. */
+/*
+ * Load words until @n are done or a load faults, with Z clear and V set.
+ * The branches make the loops start at the start of a translation block, so
+ * that a fault in the first iteration is one in the loop's block too.
+ */
 extern char walk_load[], walk_load_cmp[];
 void walk(uint32_t n, uint32_t *p);
 void walk_cmp(uint32_t *end, uint32_t *p);
 asm(".pushsection .text\n.arm\n.balign 64\n.type walk,%function\n"
-    "walk: mov r2, #0x80000000\n cmp r2, #1\n"
+    "walk: mov r2, #0x80000000\n cmp r2, #1\n b walk_load\n"
     "walk_load: ldr r3, [r1], #4\n subs r0, r0, #2\n bne walk_load\n"
     "bx lr\n.type walk_cmp,%function\n"
-    "walk_cmp: mov r2, #0x80000000\n cmp r2, #1\n"
+    "walk_cmp: mov r2, #0x80000000\n cmp r2, #1\n b 1f\n"
     "1: add r2, r1, #4\n walk_load_cmp: ldr r3, [r1]\n"
     "mov r1, r2\n cmp r1, r0\n bne 1b\n"
     "bx lr\n.popsection\n");

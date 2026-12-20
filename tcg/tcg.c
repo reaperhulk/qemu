@@ -4326,8 +4326,10 @@ static void loop_out_cmp(TCGContext *s, TCGOp *before, TCGArg a, TCGArg b,
     loop_op3(s, before, INDEX_op_xor, v, n, t);
     loop_op3(s, before, INDEX_op_xor, x, t, b);
     loop_op3(s, before, INDEX_op_and, v, v, x);
-    loop_op3(s, before, INDEX_op_st, loop_const(s, 0),
-             tcgv_ptr_arg(tcg_env), s->loop_cmp.offset);
+    if (!s->loop_turn_cmp) {
+        loop_op3(s, before, INDEX_op_st, loop_const(s, 0),
+                 tcgv_ptr_arg(tcg_env), s->loop_cmp.offset);
+    }
 }
 
 /*
@@ -4335,9 +4337,13 @@ static void loop_out_cmp(TCGContext *s, TCGOp *before, TCGArg a, TCGArg b,
  * the flags, then compute them only when the loop ends.  Each iteration
  * notes in env what it compared: if a guest access faults in a later one,
  * the target computes the flags from that, as both values are still there.
+ *
+ * If every access in the loop has a record for the fault handler, which is
+ * so unless @needs_env, then the note can go there instead.  The handler
+ * needs to know if this is the first iteration, see loop_turn_cmp.
  */
 static void loop_cmp_pass(TCGContext *s, TCGOp *head, TCGOp *back,
-                          const bool *first, bool *written)
+                          const bool *first, bool *written, bool needs_env)
 {
     const int flags[4] = {
         s->loop_cmp.n, s->loop_cmp.z, s->loop_cmp.c, s->loop_cmp.v
@@ -4526,8 +4532,15 @@ static void loop_cmp_pass(TCGContext *s, TCGOp *head, TCGOp *back,
     desc = TCG_LOOP_CMP_VALID | (wrote_a ? TCG_LOOP_CMP_WROTE_A : 0) |
            (tb->kind == TEMP_CONST ? TCG_LOOP_CMP_CONST : 0) |
            ta->mem_offset << 3 | (uint32_t)val << 17;
-    loop_op3(s, brcond, INDEX_op_st, loop_const(s, (int32_t)desc),
-             tcgv_ptr_arg(tcg_env), s->loop_cmp.offset);
+#ifdef TCG_TARGET_HAS_loop_turn_reg
+    if (!needs_env) {
+        s->loop_turn_cmp = desc;
+    }
+#endif
+    if (!s->loop_turn_cmp) {
+        loop_op3(s, brcond, INDEX_op_st, loop_const(s, (int32_t)desc),
+                 tcgv_ptr_arg(tcg_env), s->loop_cmp.offset);
+    }
 
     /* When the loop ends, and at a request to exit. */
     loop_out_cmp(s, QTAILQ_NEXT(exit, link), a, b, wrote_a);
@@ -4567,7 +4580,14 @@ static void loop_pass(TCGContext *s)
     s->nb_loop_regs = 0;
     s->loop_exit = NULL;
     s->loop_req = s->exitreq_label;
+#ifdef TCG_TARGET_HAS_loop_turn_reg
+    if (s->loop_top && s->loop_turn_cmp) {
+        /* The last translation was given up within the loop. */
+        tcg_regset_reset_reg(s->reserved_regs, s->loop_turn_reg);
+    }
+#endif
     s->loop_top = NULL;
+    s->loop_turn_cmp = 0;
     if (!back) {
         return;
     }
@@ -4628,10 +4648,11 @@ static void loop_pass(TCGContext *s)
         }
     }
 
-    loop_cmp_pass(s, head, back, first, written);
+    loop_cmp_pass(s, head, back, first, written, needs_env);
 
     max = ctpop64(tcg_target_available_regs[TCG_TYPE_I64] &
-                  ~s->reserved_regs) - TCG_TARGET_LOOP_SCRATCH_REGS;
+                  ~s->reserved_regs) - TCG_TARGET_LOOP_SCRATCH_REGS -
+          (s->loop_turn_cmp != 0);
     for (int pass = 0; pass < 3; pass++) {
         for (int i = 0; i < s->nb_globals && nb < max; i++) {
             TCGTemp *ts = &s->temps[i];
@@ -8016,6 +8037,9 @@ typedef struct LazyRecipe {
     uint32_t carry;         /* LAZY_REG, or 0 */
     uint32_t xor_out;       /* LAZY_REG, or 0 */
     bool overflow;
+    uint32_t loop_cmp;      /* LAZY_REG, or 0 */
+    uint32_t loop_val;      /* what to write there if @loop_reg >= 0 */
+    uint32_t loop_reg;
     uint32_t nb_in;
     struct {
         enum { LAZY_IN_CONST, LAZY_IN_REG, LAZY_IN_MEM, LAZY_IN_MEM32 } kind;
@@ -8026,7 +8050,13 @@ typedef struct LazyRecipe {
 
 static void lazy_put_recipe(GByteArray *a, const LazyRecipe *r)
 {
-    lazy_put_uleb128(a, r->nb_in * 4 + r->overflow * 2 + (r->carry != 0));
+    lazy_put_uleb128(a, r->nb_in * 8 + (r->loop_cmp != 0) * 4 +
+                        r->overflow * 2 + (r->carry != 0));
+    if (r->loop_cmp) {
+        lazy_put_uleb128(a, r->loop_cmp);
+        lazy_put_uleb128(a, r->loop_val);
+        lazy_put_uleb128(a, r->loop_reg);
+    }
     if (r->carry) {
         lazy_put_uleb128(a, r->carry);
     }
@@ -8046,7 +8076,12 @@ static void lazy_get_recipe(const uint8_t **pp, LazyRecipe *r)
 {
     uint32_t val = lazy_get_uleb128(pp);
 
-    *r = (LazyRecipe) { .nb_in = val / 4, .overflow = val & 2 };
+    *r = (LazyRecipe) { .nb_in = val / 8, .overflow = val & 2 };
+    if (val & 4) {
+        r->loop_cmp = lazy_get_uleb128(pp);
+        r->loop_val = lazy_get_uleb128(pp);
+        r->loop_reg = lazy_get_uleb128(pp);
+    }
     if (val & 1) {
         r->carry = lazy_get_uleb128(pp);
     }
@@ -8110,6 +8145,9 @@ static void lazy_run_recipe(const LazyRecipe *r, void *env,
     if (r->carry) {
         lazy_write(env, r->carry, host->carry);
     }
+    if (r->loop_cmp && (int32_t)host->reg[r->loop_reg] >= 0) {
+        lazy_write(env, r->loop_cmp, r->loop_val);
+    }
 }
 
 /* Where the inputs of the recipe of @op are now. */
@@ -8118,6 +8156,13 @@ static void tcg_find_recipe(TCGContext *s, const TCGOp *op, LazyRecipe *out)
     const TCGFaultRecipe *r;
 
     *out = (LazyRecipe) { };
+#ifdef TCG_TARGET_HAS_loop_turn_reg
+    if (s->loop_top && s->loop_turn_cmp) {
+        out->loop_cmp = LAZY_REG(s->loop_cmp.offset, false);
+        out->loop_val = s->loop_turn_cmp;
+        out->loop_reg = s->loop_turn_reg;
+    }
+#endif
     if (!op->fault_recipe) {
         return;
     }
@@ -8235,7 +8280,7 @@ static void tcg_record_lazy_globals(TCGContext *s, uint32_t insn, uint32_t end,
                                     const uint32_t *regs,
                                     const LazyRecipe *recipe)
 {
-    bool has_recipe = recipe->carry || recipe->nb_in;
+    bool has_recipe = recipe->carry || recipe->nb_in || recipe->loop_cmp;
     int n = 0;
 
     for (int r = 0; r < TCG_TARGET_NB_FAULT_REGS; r++) {
@@ -8432,6 +8477,28 @@ static void tcg_reg_alloc_loop_head(TCGContext *s)
         /* None was spilled for another. */
         tcg_debug_assert(s->loop_regs[i].ts->val_type == TEMP_VAL_REG);
     }
+#ifdef TCG_TARGET_HAS_loop_turn_reg
+    if (s->loop_turn_cmp) {
+        /* The one that the register allocator would take last. */
+        TCGReg turn = TCG_REG_ZERO;
+
+        for (int i = 0; i < ARRAY_SIZE(tcg_target_reg_alloc_order); i++) {
+            TCGReg reg = tcg_target_reg_alloc_order[i];
+
+            if (tcg_regset_test_reg(tcg_target_available_regs[TCG_TYPE_I32],
+                                    reg) &&
+                !tcg_regset_test_reg(s->reserved_regs, reg) &&
+                !s->reg_to_temp[reg]) {
+                turn = reg;
+            }
+        }
+        g_assert(turn != TCG_REG_ZERO);
+        tcg_debug_assert(turn < TCG_TARGET_NB_FAULT_REGS);
+        tcg_regset_set_reg(s->reserved_regs, turn);
+        s->loop_turn_reg = turn;
+        tcg_out_movi(s, TCG_TYPE_I32, turn, -1);
+    }
+#endif
     s->loop_top = s->code_ptr;
 }
 
@@ -8521,8 +8588,17 @@ static void tcg_reg_alloc_loop_back(TCGContext *s, const TCGOp *op)
         }
     } while (again);
 
+#ifdef TCG_TARGET_HAS_loop_turn_reg
+    tcg_out_loop_back(s, s->loop_top, offsetof(CPUState, neg.icount_decr.u32) -
+                                      sizeof(CPUState),
+                      s->loop_turn_cmp ? s->loop_turn_reg : TCG_REG_TMP0);
+    if (s->loop_turn_cmp) {
+        tcg_regset_reset_reg(s->reserved_regs, s->loop_turn_reg);
+    }
+#else
     tcg_out_loop_back(s, s->loop_top, offsetof(CPUState, neg.icount_decr.u32) -
                                       sizeof(CPUState));
+#endif
     s->loop_top = NULL;
 
     /* A request to exit: as if at the start of the TB. */
