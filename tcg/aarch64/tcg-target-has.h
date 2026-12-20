@@ -20,6 +20,11 @@
 #define TCG_TARGET_I32_ZERO_EXTENDED
 #define TCG_TARGET_HAS_extr_i64_i32     1
 #define TCG_TARGET_HAS_extr_high_first
+/*
+ * Each TCG_TYPE_I32 op in op_reads_low_half() clears the high half of its
+ * output, with any constants, also if those of its inputs are not clear.
+ */
+#define TCG_TARGET_HAS_extrl_low_only
 
 #define TCG_TARGET_HAS_fold_inputs
 #define TCG_TARGET_HAS_alu_sh

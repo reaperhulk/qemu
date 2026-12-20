@@ -5315,6 +5315,7 @@ static void carry_from_add_pass(TCGContext *s)
 #endif
 }
 
+#ifdef TCG_TARGET_HAS_extrl_low_only
 /* Whether @op, if its type is I32, reads only the low half of input @i. */
 static bool op_reads_low_half(const TCGOp *op, int i)
 {
@@ -5338,18 +5339,23 @@ static bool op_reads_low_half(const TCGOp *op, int i)
         return false;
     }
 }
+#endif
 
 /*
  * With TCG_TARGET_I32_ZERO_EXTENDED, extrl_i64_i32 clears the high half of a
  * register, for uses of it as a 64-bit value or as an address.  Find those
  * that have no such use: they are only a new name for the register.
  *
+ * The output of each op in op_reads_low_half() must have a clear high half
+ * whatever is in that of its inputs, so this is only for hosts that say so.
+ * x86-64 does not: an OR of a byte leaves the rest of the register as it is.
+ *
  * Globals are written to env as 32 bits, also when a guest access faults.
  * This must come after all passes that change what reads a temp.
  */
 static void extrl_low_only_pass(TCGContext *s)
 {
-#ifdef TCG_TARGET_I32_ZERO_EXTENDED
+#ifdef TCG_TARGET_HAS_extrl_low_only
     bool *high = tcg_malloc((s->nb_temps + s->nb_globals) * sizeof(bool));
     bool *next = high + s->nb_temps, again = false;
     TCGOp *op;

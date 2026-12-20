@@ -71,6 +71,38 @@ static void test_uses(uint32_t n, uint32_t m)
     check("carry", carry, (uint32_t)(want + lo) < want);
 }
 
+/*
+ * Change the low half with a constant of a byte, which the host may apply to
+ * only that byte of its register, and then use it as a 64-bit addend.  The
+ * high half is not used, so that the low one may stay where the product was.
+ */
+#define TEST_BYTE(insn, n, m, result)                                   \
+    do {                                                                \
+        uint32_t hi = 5, lo = 7, want_hi = 5, want;                     \
+                                                                        \
+        asm("umaal %[lo], %[hi], %[n], %[m]\n\t"                        \
+            insn " %[lo], %[lo], #0xf8\n\t"                             \
+            "mov %[hi], #9\n\t"                                         \
+            "umaal %[lo], %[hi], %[n], %[m]"                            \
+            : [lo] "+&r"(lo), [hi] "+&r"(hi)                            \
+            : [n] "r"(n), [m] "r"(m));                                  \
+        want = umaal(&want_hi, 7, n, m);                                \
+        want_hi = 9;                                                    \
+        want = umaal(&want_hi, (result), n, m);                         \
+        check(insn " low", lo, want);                                   \
+        check(insn " high", hi, want_hi);                               \
+    } while (0)
+
+static void test_bytes(uint32_t n, uint32_t m)
+{
+    TEST_BYTE("orr", n, m, want | 0xf8);
+    TEST_BYTE("eor", n, m, want ^ 0xf8);
+    TEST_BYTE("and", n, m, want & 0xf8);
+    TEST_BYTE("bic", n, m, want & ~0xf8);
+    TEST_BYTE("add", n, m, want + 0xf8);
+    TEST_BYTE("sub", n, m, want - 0xf8);
+}
+
 /* The low half goes to the next iteration, as an addend or an address. */
 static void test_loops(uint32_t n, uint32_t m)
 {
@@ -116,6 +148,7 @@ int main(void)
     for (int i = 0; i < 8; i++) {
         for (int j = 0; j < 8; j++) {
             test_uses(v[i], v[j]);
+            test_bytes(v[i], v[j]);
             test_loops(v[i], v[j]);
         }
     }
