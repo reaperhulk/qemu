@@ -173,7 +173,7 @@ int main(void)
     sigaction(SIGALRM, &st, NULL);
     setitimer(ITIMER_REAL, &it, NULL);
 
-    for (int i = 0; i < 80000; i++) {
+    for (int i = 0; i < 120000; i++) {
         State a = { }, b;
         uint8_t *p = mem + page;
         uint32_t base = rnd() % (3 * page), near = rnd() % 2 ? 600 : 0;

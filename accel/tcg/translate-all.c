@@ -163,6 +163,9 @@ uintptr_t cpu_fast_loop_resume(uintptr_t host_pc)
     if (ofs < tb->fast_start || ofs >= tb->fast_end) {
         return 0;
     }
+    if (tb->fast_half && ofs >= tb->fast_half) {
+        return (uintptr_t)tb->tc.ptr + tb->fast_half_resume;
+    }
     return (uintptr_t)tb->tc.ptr + tb->fast_resume;
 }
 

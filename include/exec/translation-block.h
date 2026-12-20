@@ -101,9 +101,10 @@ struct TranslationBlock {
     /*
      * Host code from fast_start to fast_end, relative to tc.ptr, runs several
      * iterations of such a loop at once.  If an access there faults, go on at
-     * fast_resume, which repeats it insn by insn.
+     * fast_resume, which repeats it insn by insn.  From fast_half on, if that
+     * is not 0, one of the iterations is complete: go on at fast_half_resume.
      */
-    uint16_t fast_start, fast_end, fast_resume;
+    uint16_t fast_start, fast_half, fast_end, fast_resume, fast_half_resume;
 
     struct tb_tc tc;
 

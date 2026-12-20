@@ -2238,6 +2238,18 @@ static void tcg_out_cbz_label(TCGContext *s, TCGType ext, TCGReg rt,
     tcg_out_insn(s, cbz, CBZ, ext, rt, 0);
 }
 
+/* The next iteration of the loop of tcg_out_mul_rows. */
+static void tcg_out_mul_rows_next(TCGContext *s, const TCGMulRowsRegs *r,
+                                  int steps)
+{
+    tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I32, r->t, r->t, 8 * steps);
+    for (int i = 0; i < 2; i++) {
+        tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I32,
+                     r->p[i], r->p[i], 8 * steps);
+    }
+    tcg_out_insn(s, addsub_imm, SUBI, TCG_TYPE_I32, r->n, r->n, 2 * steps);
+}
+
 /*
  * See TCGMulRows.  Write P and Q for p[0] and p[1], B for 2**32, and all
  * words of 64 bits.  The rows of P can be added to t at once, as they are
@@ -2256,17 +2268,24 @@ static void tcg_out_cbz_label(TCGContext *s, TCGType ext, TCGReg rt,
  * If so, do all again by rows, for which the carries that the loop started
  * with and the t that it loaded are needed, and the latter is what it has
  * stored minus all that was added.
+ *
+ * The loop does two iterations at once, after a single one if needed to leave
+ * just the last iteration to the insns that follow, which set the flags.  Both
+ * stores come after all loads.  If the second store faults, the first iteration
+ * is complete, and the registers must say so.
  */
 static void tcg_out_mul_rows(TCGContext *s, const TCGMulRowsRegs *r)
 {
     /* This is before the first guest insn, so TMP2 is free as well. */
     const TCGReg n0 = TCG_REG_TMP2, lo = TCG_REG_TMP1, irq = TCG_REG_TMP0;
+    const TCGReg x2 = TCG_REG_TMP0;
     const TCGReg x = r->tmp[0], y = r->tmp[1];
     const TCGReg *k = &r->tmp[2], *m = &r->tmp[4];
     const TCGReg *h = &r->tmp[2], end = r->tmp[2];
     TCGLabel *skip = gen_new_label(), *loop = gen_new_label();
     TCGLabel *resume = gen_new_label(), *again = gen_new_label();
     TCGLabel *redo = gen_new_label(), *done = gen_new_label();
+    TCGLabel *pairs = gen_new_label();
     TranslationBlock *tb = s->gen_tb;
     const void *start = tcg_splitwx_to_rx(s->code_buf);
 
@@ -2303,26 +2322,45 @@ static void tcg_out_mul_rows(TCGContext *s, const TCGMulRowsRegs *r)
         tcg_out_insn(s, addsub_realshift, ADD_LSL, TCG_TYPE_I64,
                      m[i], r->m[i], r->m[2 + i], 32);
     }
-    tcg_out_label(s, loop);
+    /* n is even if this is to end at all; if not, both loops just go on. */
+    tcg_out_reloc(s, s->code_ptr, R_AARCH64_TSTBR14, pairs, 0);
+    tcg_out_insn(s, tbz, TBNZ, r->n, 1, 0);
     tcg_out_ldst(s, Ildst_imm_LDRX, x, r->t, 8, 3);
     for (int i = 0; i < 2; i++) {
         tcg_out_ldst(s, Ildst_imm_LDRX, y, r->p[i], 8, 3);
         tcg_out_mul_row(s, k[i], x, y, m[i], k[i], lo);
     }
     tcg_out_ldst(s, Ildst_imm_STRX, x, r->t, 0, 3);
+    tcg_out_mul_rows_next(s, r, 1);
+    tcg_out_label(s, pairs);
+
+    /* Here n >= 6, and so it is at the top of the loop. */
+    tcg_out_label(s, loop);
+    for (int j = 0; j < 2; j++) {
+        TCGReg xj = j ? x2 : x;
+
+        tcg_out_ldst(s, Ildst_imm_LDRX, xj, r->t, 8 + 8 * j, 3);
+        for (int i = 0; i < 2; i++) {
+            tcg_out_ldst(s, Ildst_imm_LDRX, y, r->p[i], 8 + 8 * j, 3);
+            tcg_out_mul_row(s, k[i], xj, y, m[i], k[i], lo);
+        }
+    }
+    tcg_out_ldst(s, Ildst_imm_STRX, x, r->t, 0, 3);
+    tb->fast_half = tcg_splitwx_to_rx(s->code_ptr) - start;
+    tcg_out_ldst(s, Ildst_imm_STRX, x2, r->t, 8, 3);
     tb->fast_end = tcg_splitwx_to_rx(s->code_ptr) - start;
 
-    tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I32, r->t, r->t, 8);
-    tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I32, r->p[0], r->p[0], 8);
-    tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I32, r->p[1], r->p[1], 8);
+    tcg_out_mul_rows_next(s, r, 2);
     tcg_out_ld(s, TCG_TYPE_I32, irq, TCG_AREG0,
                offsetof(CPUState, neg.icount_decr.u32) - sizeof(CPUState));
-    tcg_out_insn(s, addsub_imm, SUBI, TCG_TYPE_I32, r->n, r->n, 2);
     tcg_out_reloc(s, s->code_ptr, R_AARCH64_TSTBR14, resume, 0);
     tcg_out_insn(s, tbz, TBNZ, irq, 31, 0);
-    tcg_out_insn(s, addsub_imm, SUBSI, TCG_TYPE_I32, TCG_REG_XZR, r->n, 2);
+    tcg_out_insn(s, addsub_imm, SUBSI, TCG_TYPE_I32, TCG_REG_XZR, r->n, 5);
     tcg_out_bcond_label(s, TCG_COND_GTU, loop);
+    tcg_out_br(s, resume);
 
+    tb->fast_half_resume = tcg_splitwx_to_rx(s->code_ptr) - start;
+    tcg_out_mul_rows_next(s, r, 1);
     tcg_out_label(s, resume);
     tb->fast_resume = tcg_splitwx_to_rx(s->code_ptr) - start;
     tcg_out_insn(s, addsub_shift, SUBS, TCG_TYPE_I32, TCG_REG_XZR, r->n, n0);

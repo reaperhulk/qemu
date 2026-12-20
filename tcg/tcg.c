@@ -4551,7 +4551,7 @@ static void loop_cmp_pass(TCGContext *s, TCGOp *head, TCGOp *back,
 static void loop_pass(TCGContext *s)
 {
     s->gen_tb->loops = false;
-    s->gen_tb->fast_start = s->gen_tb->fast_end = 0;
+    s->gen_tb->fast_start = s->gen_tb->fast_end = s->gen_tb->fast_half = 0;
 #ifdef TCG_TARGET_HAS_loop_tb
     TCGOp *back = s->loop_op, *op, *next, *head;
     bool *first, *written, *stale, needs_env = false;
