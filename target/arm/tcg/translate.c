@@ -6693,6 +6693,133 @@ static uint32_t arm_ldl_code(CPUARMState *env, DisasContextBase *s,
     return translator_ldl_end(env, s, addr, sctlr_b ? MO_BE : MO_LE);
 }
 
+#ifdef CONFIG_USER_ONLY
+/*
+ * Translate a whole loop of LDREXD and STREXD as one atomic operation:
+ *
+ *     1: ldrexd  rt, rt2, [rn]          1: ldrexd  rt, rt2, [rn]
+ *        cmp     rt, ra                    adds    ra, rt, #imm
+ *        cmpeq   rt2, rb                   adc     rb, rt2, #0
+ *        bne     2f                        strexd  rd, ra, rb, [rn]
+ *        strexd  rd, rc, rc2, [rn]         cmp     rd, #0
+ *        cmp     rd, #0                    bne     1b
+ *        bne     1b
+ *     2:
+ *
+ * These are compare_exchange and fetch_add as compilers emit them.  When
+ * threads compete for the memory, separate insns move the cache line twice
+ * for each attempt, and many attempts fail.  Clearing the exclusive monitor
+ * also when the comparison fails is allowed, as it may be lost at any time.
+ */
+static bool trans_exclusive_loop(DisasContext *s, CPUState *cpu, uint32_t insn)
+{
+    CPUARMState *env = cpu_env(cpu);
+    uint32_t pc = s->base.pc_next;
+    int rt = extract32(insn, 12, 4), rt2 = rt + 1;
+    int rn = extract32(insn, 16, 4);
+    uint32_t loaded = 3u << rt, used, w[6];
+    MemOp opc = MO_UQ | MO_ALIGN;
+    TCGv_i64 old, new;
+    TCGv_i32 addr;
+    TCGv_va taddr;
+    int ra, rb, rc, rd, n;
+    bool is_add;
+
+    if ((insn & 0xfff00fff) != 0xe1b00f9f || (rt & 1) || rt >= 12 ||
+        !arm_dc_feature(s, ARM_FEATURE_V7) ||
+        s->be_data != MO_LE || s->base.plugin_enabled ||
+        !QTAILQ_EMPTY(&cpu->breakpoints) ||
+        s->base.max_insns - s->base.num_insns < 6 ||
+        !translator_is_same_page(&s->base, pc + 27)) {
+        return false;
+    }
+    for (int i = 0; i < 6; i++) {
+        w[i] = arm_ldl_code(env, &s->base, pc + 4 + i * 4, s->sctlr_b);
+        if (i == 0 && (w[0] & 0xfffffff0) != (0xe1500000 | rt << 16) &&
+            (w[0] & 0xffff0000) != (0xe2900000 | rt << 16)) {
+            return false;
+        }
+    }
+
+    is_add = extract32(w[0], 25, 1);
+    if (is_add) {
+        ra = extract32(w[0], 12, 4);
+        rb = extract32(w[1], 12, 4);
+        rc = ra;
+        rd = extract32(w[2], 12, 4);
+        n = 6;
+        if (w[1] != (0xe2a00000 | rt2 << 16 | rb << 12) || rb != ra + 1 ||
+            w[2] != (0xe1a00f90 | rn << 16 | rd << 12 | rc) ||
+            w[3] != (0xe3500000 | rd << 16) || w[4] != 0x1afffff9) {
+            return false;
+        }
+    } else {
+        ra = extract32(w[0], 0, 4);
+        rb = extract32(w[1], 0, 4);
+        rc = extract32(w[3], 0, 4);
+        rd = extract32(w[3], 12, 4);
+        n = 7;
+        if (w[1] != (0x01500000 | rt2 << 16 | rb) || w[2] != 0x1a000002 ||
+            w[3] != (0xe1a00f90 | rn << 16 | rd << 12 | rc) ||
+            w[4] != (0xe3500000 | rd << 16) || w[5] != 0x1afffff8) {
+            return false;
+        }
+    }
+    /* The loop must not change its own inputs, other than by rt and rt2. */
+    used = 1u << rn | 1u << ra | 1u << rb | 3u << rc;
+    if ((rc & 1) || rc >= 12 || ((used | 1u << rd) & (1u << 15)) ||
+        (used & loaded) || (used & (1u << rd)) ||
+        (is_add && ((3u << rc) & (1u << rn)))) {
+        return false;
+    }
+
+    addr = load_reg(s, rn);
+    taddr = gen_aa32_addr(s, addr, opc);
+    old = tcg_temp_new_i64();
+    new = tcg_temp_new_i64();
+    if (is_add) {
+        TCGv_i64 imm = tcg_constant_i64(
+            ror32(extract32(w[0], 0, 8), extract32(w[0], 8, 4) * 2));
+
+        tcg_gen_atomic_fetch_add_i64(old, taddr, imm, get_mem_index(s), opc);
+        tcg_gen_add_i64(new, old, imm);
+        tcg_gen_extr_i64_i32(cpu_R[rt], cpu_R[rt2], old);
+        tcg_gen_extr_i64_i32(cpu_R[ra], cpu_R[rb], new);
+        tcg_gen_movi_i32(cpu_R[rd], 0);
+        tcg_gen_movi_i32(cpu_NF, 0);
+        tcg_gen_movi_i32(cpu_ZF, 0);
+        tcg_gen_movi_i32(cpu_CF, 1);
+        tcg_gen_movi_i32(cpu_VF, 0);
+    } else {
+        TCGv_i64 cmp = tcg_temp_new_i64();
+        TCGv_i32 zero = tcg_constant_i32(0);
+        TCGv_i32 a = tcg_temp_new_i32();
+        TCGv_i32 b = tcg_temp_new_i32();
+        TCGv_i32 t = tcg_temp_new_i32();
+
+        tcg_gen_concat_i32_i64(cmp, cpu_R[ra], cpu_R[rb]);
+        tcg_gen_concat_i32_i64(new, cpu_R[rc], cpu_R[rc + 1]);
+        tcg_gen_atomic_cmpxchg_i64(old, taddr, cmp, new,
+                                   get_mem_index(s), opc);
+        tcg_gen_extr_i64_i32(cpu_R[rt], cpu_R[rt2], old);
+        /*
+         * If the first words are equal, the flags are from the second ones.
+         * If those are equal too, "cmp rd, #0" sets the same flags again.
+         */
+        tcg_gen_movcond_i32(TCG_COND_EQ, a, cpu_R[rt], cpu_R[ra],
+                            cpu_R[rt2], cpu_R[rt]);
+        tcg_gen_movcond_i32(TCG_COND_EQ, b, cpu_R[rt], cpu_R[ra],
+                            cpu_R[rb], cpu_R[ra]);
+        gen_sub_CC(t, a, b);
+        tcg_gen_movcond_i32(TCG_COND_EQ, cpu_R[rd], cpu_ZF, zero,
+                            zero, cpu_R[rd]);
+    }
+    tcg_gen_movi_i64(cpu_exclusive_addr, -1);
+    s->base.pc_next = pc + n * 4;
+    return true;
+}
+#endif
+
 static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -6728,6 +6855,11 @@ static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     dc->pc_curr = pc;
     insn = arm_ldl_code(env, &dc->base, pc, dc->sctlr_b);
     dc->insn = insn;
+#ifdef CONFIG_USER_ONLY
+    if (trans_exclusive_loop(dc, cpu, insn)) {
+        return;
+    }
+#endif
     dc->base.pc_next = pc + 4;
     disas_arm_insn(dc, insn);
 
