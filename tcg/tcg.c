@@ -6523,6 +6523,7 @@ static bool carry_at_fault_pass(TCGContext *s)
 }
 #endif
 
+#ifdef TCG_TARGET_HAS_sub_flags
 /* Is @op "args[0] = a OPC b" for I32, in either order? */
 static bool op_is_i32_commutative(const TCGOp *op, TCGOpcode opc,
                                   TCGArg a, TCGArg b)
@@ -6548,6 +6549,38 @@ static TCGLifeData op_input_life(const TCGOp *op, TCGArg arg, int n)
     }
     return 0;
 }
+
+/*
+ * @op, the last use of the constant @arg in its basic block, goes away.
+ * If there is an earlier one, the constant has to die there.
+ */
+static void const_dies_before(TCGOp *op, TCGArg arg)
+{
+    while ((op = QTAILQ_PREV(op, link)) != NULL) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+        int nb_o = def->nb_oargs, nb_i = def->nb_iargs;
+        bool found = false;
+
+        if ((def->flags & (TCG_OPF_BB_END | TCG_OPF_BB_EXIT)) &&
+            !(def->flags & TCG_OPF_COND_BRANCH)) {
+            return;
+        }
+        if (op->opc == INDEX_op_call) {
+            nb_o = TCGOP_CALLO(op);
+            nb_i = TCGOP_CALLI(op);
+        }
+        for (int i = nb_o; i < nb_o + nb_i; i++) {
+            if (op->args[i] == arg) {
+                op->life |= DEAD_ARG << i;
+                found = true;
+            }
+        }
+        if (found) {
+            return;
+        }
+    }
+}
+#endif
 
 /*
  * Guests with flags like Arm's compute them for a subtraction in pieces:
@@ -6636,6 +6669,9 @@ static bool sub_flags_pass(TCGContext *s)
         /* Usually this is all that changes, and liveness need not run again. */
         n->life = life | op_output_life(d) | op_output_life(c) << 1 |
                   op_input_life(c, a, nb_o) | op_input_life(c, b, nb_o + 1);
+        if (d->opc == INDEX_op_add && (d->life & (DEAD_ARG << 2))) {
+            const_dies_before(d, d->args[2]);
+        }
         n->output_pref[0] = d->output_pref[0];
         n->output_pref[1] = c->output_pref[0];
         tcg_op_remove(s, d);
