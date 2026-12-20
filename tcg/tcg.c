@@ -5650,6 +5650,88 @@ static void xor_rotate_pass(TCGContext *s)
     }
 }
 
+/* If @op shifts by a constant, return the count and whether it is to the left. */
+static bool const_shift(TCGOp *op, bool *left, int64_t *count)
+{
+    int w = tcg_type_size(TCGOP_TYPE(op)) * 8;
+
+    switch (op->opc) {
+    case INDEX_op_shl:
+    case INDEX_op_shr:
+        if (arg_temp(op->args[2])->kind != TEMP_CONST) {
+            return false;
+        }
+        *left = op->opc == INDEX_op_shl;
+        *count = arg_temp(op->args[2])->val;
+        return true;
+    case INDEX_op_extract:
+        *left = false;
+        *count = op->args[2];
+        return op->args[2] + op->args[3] == w;
+    default:
+        return false;
+    }
+}
+
+/*
+ * Without a rotate insn, guests use two shifts in opposite directions:
+ *     shl l, x, k; shr r, x, w - k; or d, l, r
+ * Compute d with a rotate.  The shifts stay for as long as something can
+ * see their results; if nothing can, the liveness pass removes them.
+ */
+static void or_rotate_pass(TCGContext *s)
+{
+    TCGOp *op;
+
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        TCGType type;
+        TCGOp *a, *b, *first, *new;
+        int64_t ka, kb, k;
+        bool la, lb, use_rotl;
+        TCGArg x, rot;
+        int w;
+
+        if (op->opc != INDEX_op_or) {
+            continue;
+        }
+        type = TCGOP_TYPE(op);
+        w = tcg_type_size(type) * 8;
+        a = find_source(op, op->args[1]);
+        b = find_source(op, op->args[2]);
+        if (!a || !b || a == b ||
+            !const_shift(a, &la, &ka) || !const_shift(b, &lb, &kb) ||
+            TCGOP_TYPE(a) != type || TCGOP_TYPE(b) != type ||
+            la == lb || ka <= 0 || kb <= 0 || ka + kb != w ||
+            a->args[1] != b->args[1]) {
+            continue;
+        }
+        x = a->args[1];
+        if (same_input(a, b, x)) {
+            first = a;
+        } else if (same_input(b, a, x)) {
+            first = b;
+        } else {
+            continue;
+        }
+        k = la ? ka : kb;
+        use_rotl = tcg_op_supported(INDEX_op_rotl, type, 0);
+        if (!use_rotl && !tcg_op_supported(INDEX_op_rotr, type, 0)) {
+            continue;
+        }
+
+        rot = temp_arg(tcg_temp_new_internal(type, TEMP_EBB));
+        new = tcg_op_insert_before(s, first,
+                                   use_rotl ? INDEX_op_rotl : INDEX_op_rotr,
+                                   type, 3);
+        new->args[0] = rot;
+        new->args[1] = x;
+        new->args[2] = temp_arg(tcg_constant_internal(type,
+                                                      use_rotl ? k : w - k));
+        op->opc = INDEX_op_mov;
+        op->args[1] = rot;
+    }
+}
+
 /*
  * Tell the backend which rotates have a constant count: those can write to
  * a register other than the input.  Let a 32-bit one read the low half of a
@@ -10270,6 +10352,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     dead_store_pass(s);
     fold_ldst_offset_pass(s);
     xor_rotate_pass(s);
+    or_rotate_pass(s);
     low_half_pass(s);
     extract_from_shifts_pass(s);
     rotl_imm_pass(s);
