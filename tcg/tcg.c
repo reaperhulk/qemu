@@ -7250,7 +7250,6 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
     bool lazy_globals = false;
     uint32_t lazy_regs[TCG_TARGET_NB_FAULT_REGS];
     LazyRecipe lazy_recipe;
-    uint32_t lazy_insn = 0;
 #endif
 
     if (def->flags & TCG_OPF_CARRY_IN) {
@@ -7845,7 +7844,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
             /* See fold_ldst_offset_pass. */
             s->qemu_ldst_ofs = sextract64(new_args[2], 32, 32);
 #ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
-            lazy_insn = tcg_current_code_size(s);
+            s->lazy_insn = tcg_current_code_size(s);
 #endif
             out->out(s, type, new_args[0], new_args[1], new_args[2]);
         }
@@ -7968,7 +7967,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 
 #ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
     if (lazy_globals) {
-        tcg_record_lazy_globals(s, lazy_insn, tcg_current_code_size(s),
+        tcg_record_lazy_globals(s, s->lazy_insn, tcg_current_code_size(s),
                                 lazy_regs, &lazy_recipe);
         if (op->fault_recipe &&
             s->fault_recipes[op->fault_recipe - 1].carry_dies) {

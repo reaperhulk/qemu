@@ -1636,12 +1636,75 @@ static const TCGLdstHelperParam ldst_helper_param = {
     .ntmp = 1, .tmp = { TCG_REG_TMP0 }
 };
 
+/*
+ * Whether the slow path of a user-mode access is only for addresses that the
+ * guest may not use, so that it can raise a host signal.
+ */
+static bool ldst_align_is_trap(MemOp opc, TCGAtomAlign aa)
+{
+    return !tcg_use_softmmu && tcg_lazy_globals && (opc & MO_SIZE) <= MO_64 &&
+           aa.align == memop_alignment_bits(opc);
+}
+
+/*
+ * Whether a guest load or store may call a helper, which is only for user
+ * mode with an alignment check that cannot be done with a signal.
+ */
+static bool tcg_target_qemu_ldst_may_call(TCGContext *s, MemOp opc)
+{
+    TCGAtomAlign aa;
+
+    if (tcg_use_softmmu) {
+        return true;
+    }
+    aa = atom_and_align_for_opc(s, opc, have_lse2 ? MO_ATOM_WITHIN16
+                                                  : MO_ATOM_IFALIGN,
+                                (opc & MO_SIZE) == MO_128);
+    return aa.align != 0 && !ldst_align_is_trap(opc, aa);
+}
+
+static bool tcg_target_qemu_ldst_ofs_ok(int64_t ofs)
+{
+    return false;
+}
+
+/*
+ * The access is a single insn; an alignment check before it changes only the
+ * host flags, and sets s->lazy_insn.
+ */
+static bool tcg_target_qemu_ldst_fault_keeps_regs(MemOp opc)
+{
+    return (opc & MO_SIZE) <= MO_64;
+}
+
+/*
+ * Raise a signal from which host_signal_align_trap() finds the access.
+ * All registers except TMP0 still have their values from before it.
+ */
+static void tcg_out_align_trap(TCGContext *s, TCGLabelQemuLdst *lb)
+{
+    const tcg_insn_unit *trap;
+
+    /* Neither all zeros nor all ones in bits 48-55: never a valid address. */
+    tcg_out_insn(s, movw, MOVZ, TCG_TYPE_I64, TCG_REG_TMP0, 0x7f, 48);
+    trap = tcg_splitwx_to_rx(s->code_ptr);
+    tcg_out32(s, TCG_AARCH64_ALIGN_TRAP);
+    /* @raddr is the insn after the access. */
+    tcg_out32(s, (trap - (lb->raddr - 1)) << TCG_AARCH64_ALIGN_TRAP_SHIFT |
+                 (lb->is_ld ? 0 : TCG_AARCH64_ALIGN_TRAP_WRITE) |
+                 lb->addr_reg);
+}
+
 static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
 {
     MemOp opc = get_memop(lb->oi);
 
     if (!reloc_pc19(lb->label_ptr[0], tcg_splitwx_to_rx(s->code_ptr))) {
         return false;
+    }
+    if (!tcg_target_qemu_ldst_may_call(s, opc)) {
+        tcg_out_align_trap(s, lb);
+        return true;
     }
 
     tcg_out_ld_helper_args(s, lb, &ldst_helper_param);
@@ -1657,6 +1720,10 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
 
     if (!reloc_pc19(lb->label_ptr[0], tcg_splitwx_to_rx(s->code_ptr))) {
         return false;
+    }
+    if (!tcg_target_qemu_ldst_may_call(s, opc)) {
+        tcg_out_align_trap(s, lb);
+        return true;
     }
 
     tcg_out_st_helper_args(s, lb, &ldst_helper_param);
@@ -1768,6 +1835,7 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
             /* b.ne slow_path */
             ldst->label_ptr[0] = s->code_ptr;
             tcg_out_insn(s, bcond_imm, B_C, TCG_COND_NE, 0);
+            s->lazy_insn = tcg_current_code_size(s);
         }
 
         if (guest_base || addr_type == TCG_TYPE_I32) {

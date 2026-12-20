@@ -1039,6 +1039,32 @@ static uintptr_t host_sigbus_handler(CPUState *cpu, siginfo_t *info,
     return pc;
 }
 
+#ifdef HOST_SIGNAL_ALIGN_TRAP
+/*
+ * Handle a SIGSEGV that the backend raised on purpose, for a guest access
+ * with a misaligned address.  Does not return if it was one.
+ */
+static void host_align_trap_handler(CPUState *cpu, host_sigcontext *uc)
+{
+    TCGFaultRegs regs;
+    uint64_t addr;
+    bool is_write;
+    uintptr_t pc = host_signal_pc(uc);
+    MMUAccessType access_type;
+
+    if (!in_code_gen_buffer((void *)(pc - tcg_splitwx_diff)) ||
+        !host_signal_align_trap(uc, &addr, &is_write)) {
+        return;
+    }
+    pc = host_signal_pc(uc);
+    host_signal_fault_regs(uc, &regs);
+    cpu_restore_lazy_globals(cpu, pc, &regs);
+    access_type = adjust_signal_pc(&pc, is_write);
+    sigprocmask(SIG_SETMASK, host_signal_mask(uc), NULL);
+    cpu_loop_exit_sigbus(cpu, (abi_ptr)addr, access_type, pc);
+}
+#endif
+
 static void host_signal_handler(int host_sig, siginfo_t *info, void *puc)
 {
     CPUState *cpu = thread_cpu;
@@ -1068,6 +1094,9 @@ static void host_signal_handler(int host_sig, siginfo_t *info, void *puc)
         if (host_sig == SIGSEGV || host_sig == SIGBUS) {
             TCGFaultRegs regs;
 
+#ifdef HOST_SIGNAL_ALIGN_TRAP
+            host_align_trap_handler(cpu, uc);
+#endif
             host_signal_fault_regs(uc, &regs);
             cpu_restore_lazy_globals(cpu, host_signal_pc(uc), &regs);
         }

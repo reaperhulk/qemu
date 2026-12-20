@@ -502,6 +502,7 @@ struct TCGContext {
     GByteArray *lazy_data;
     uint32_t lazy_count;
     uint32_t lazy_end;
+    uint32_t lazy_insn;  /* the insn of the current access that can fault */
     bool lazy_const;     /* a global may be TEMP_VAL_CONST */
     uint32_t lazy_regs[TCG_TARGET_NB_FAULT_REGS];
     TCGFaultRecipe *fault_recipes;

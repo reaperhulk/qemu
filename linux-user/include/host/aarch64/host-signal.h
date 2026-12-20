@@ -11,6 +11,8 @@
 #ifndef AARCH64_HOST_SIGNAL_H
 #define AARCH64_HOST_SIGNAL_H
 
+#include "tcg/tcg.h"
+
 /* The third argument to a SA_SIGINFO handler is ucontext_t. */
 typedef ucontext_t host_sigcontext;
 
@@ -47,6 +49,44 @@ static inline void *host_signal_mask(host_sigcontext *uc)
 {
     return &uc->uc_sigmask;
 }
+
+#ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
+/* The integer registers in TCGReg order, for cpu_restore_lazy_globals(). */
+static inline void host_signal_fault_regs(host_sigcontext *uc,
+                                          TCGFaultRegs *regs)
+{
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(uc->uc_mcontext.regs) != 31);
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(regs->reg) != 32);
+    for (int i = 0; i < 31; i++) {
+        regs->reg[i] = uc->uc_mcontext.regs[i];
+    }
+    regs->reg[31] = uc->uc_mcontext.sp;
+    regs->carry = (uc->uc_mcontext.pstate >> 29) & 1;
+}
+
+/*
+ * If the fault at @uc, in generated code, was raised by the backend for a
+ * misaligned guest access, set the pc to the insn that would have done the
+ * access, and return true with the guest address and kind of the access.
+ */
+#define HOST_SIGNAL_ALIGN_TRAP
+static inline bool host_signal_align_trap(host_sigcontext *uc,
+                                          uint64_t *addr, bool *is_write)
+{
+    const uint32_t *pc = (const uint32_t *)uc->uc_mcontext.pc;
+    uint32_t desc;
+
+    if (pc[0] != TCG_AARCH64_ALIGN_TRAP) {
+        return false;
+    }
+    desc = pc[1];
+    *addr = uc->uc_mcontext.regs[desc & 31];
+    *is_write = desc & TCG_AARCH64_ALIGN_TRAP_WRITE;
+    uc->uc_mcontext.pc =
+        (uintptr_t)(pc - (desc >> TCG_AARCH64_ALIGN_TRAP_SHIFT));
+    return true;
+}
+#endif
 
 static inline bool host_signal_write(siginfo_t *info, host_sigcontext *uc)
 {

@@ -49,4 +49,20 @@ typedef enum {
 
 #define TCG_TARGET_NB_REGS 64
 
+/*
+ * See tcg/x86_64/tcg-target.h.  A misaligned user-mode access can be turned
+ * into a host fault as well, see host_signal_align_trap().
+ */
+#define TCG_TARGET_HAS_INLINE_QEMU_LDST
+#define TCG_TARGET_NB_FAULT_REGS  32    /* X0 to X30, and SP */
+
+/*
+ * The insn "ldr wzr, [x16]", which the backend emits for nothing else, with
+ * an address in x16 that always faults.  The next word describes the guest
+ * access that it stands in for.
+ */
+#define TCG_AARCH64_ALIGN_TRAP        0xb940021fu
+#define TCG_AARCH64_ALIGN_TRAP_WRITE  (1u << 5)     /* bits 0-4: address reg */
+#define TCG_AARCH64_ALIGN_TRAP_SHIFT  6             /* insns back to access */
+
 #endif /* AARCH64_TCG_TARGET_H */
