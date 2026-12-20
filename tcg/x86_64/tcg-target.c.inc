@@ -2216,6 +2216,9 @@ static bool tcg_target_qemu_ldst_ofs_ok(MemOp opc, int64_t ofs)
     if (tcg_use_softmmu) {
         return false;
     }
+    if (ofs & ((1 << memop_alignment_bits(opc)) - 1)) {
+        return false;   /* only the address without @ofs is checked */
+    }
     return ofs == (int32_t)ofs &&
            x86_guest_base.ofs + ofs == (int32_t)(x86_guest_base.ofs + ofs);
 }

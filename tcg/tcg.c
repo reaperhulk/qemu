@@ -4562,11 +4562,13 @@ typedef struct FoldInfo {
     int32_t imm;
 } FoldInfo;
 
+#ifdef TCG_TARGET_HAS_alu_sh
 /* Shifts of the second operand that the first can be swapped with. */
 static bool fold_alu_sh_commutes(TCGOpcode opc)
 {
     return opc != INDEX_op_sub && opc != INDEX_op_andc;
 }
+#endif
 
 static void fold_addr32(TCGContext *s, TCGOp *op, FoldInfo *info)
 {
@@ -4580,6 +4582,7 @@ static void fold_addr32(TCGContext *s, TCGOp *op, FoldInfo *info)
     int32_t ofs = 0;
 
     if (fi->src && fi->opc == INDEX_op_add &&
+        fi->imm > -4096 && fi->imm < 4096 &&
         info[temp_idx(fi->src)].gen == fi->src_gen &&
         !op_call_clobber(s, op, def) &&
         tcg_target_qemu_ldst_ofs_ok(opc, fi->imm)) {
@@ -4693,7 +4696,9 @@ static void fold_inputs_pass(TCGContext *s)
         if (type == TCG_TYPE_I32 &&
             (op->opc == INDEX_op_addco || op->opc == INDEX_op_addcio ||
              op->opc == INDEX_op_addci || op->opc == INDEX_op_mul ||
-             tcg_target_alu_sh_ok(op->opc))) {
+             op->opc == INDEX_op_add || op->opc == INDEX_op_sub ||
+             op->opc == INDEX_op_and || op->opc == INDEX_op_andc ||
+             op->opc == INDEX_op_or || op->opc == INDEX_op_xor)) {
             for (int i = 1; i <= 2; i++) {
                 FoldInfo *fi = &info[temp_idx(arg_temp(op->args[i]))];
 
@@ -5370,9 +5375,17 @@ static void rotl_imm_pass(TCGContext *s)
     QTAILQ_FOREACH(op, &s->ops, link) {
         TCGOp *prev;
 
-        if (op->opc != INDEX_op_rotl ||
+        if ((op->opc != INDEX_op_rotl && op->opc != INDEX_op_rotr) ||
             arg_temp(op->args[2])->kind != TEMP_CONST) {
             continue;
+        }
+        if (op->opc == INDEX_op_rotr) {
+            TCGType type = TCGOP_TYPE(op);
+            int64_t n = -arg_temp(op->args[2])->val &
+                        (tcg_type_size(type) * 8 - 1);
+
+            op->opc = INDEX_op_rotl;
+            op->args[2] = temp_arg(tcg_constant_internal(type, n));
         }
         TCGOP_FLAGS(op) = TCGOP_ROTL_IMM;
         prev = QTAILQ_PREV(op, link);

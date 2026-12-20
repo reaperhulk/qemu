@@ -28,8 +28,14 @@
 #define have_xmm32        (have_avx512bw && have_avx512dq)
 
 /* optional instructions */
-/* Keep 32-bit values zero-extended in a register.  */
+/*
+ * Keep 32-bit values zero-extended in a register: every insn with a 32-bit
+ * destination clears the high half.
+ */
+#define TCG_TARGET_I32_ZERO_EXTENDED
 #define TCG_TARGET_HAS_extr_i64_i32     1
+
+#define TCG_TARGET_HAS_fold_inputs
 
 #define TCG_TARGET_HAS_qemu_ldst_i128   (cpuinfo & CPUINFO_ATOMIC_VMOVDQA)
 
