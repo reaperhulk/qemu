@@ -436,6 +436,7 @@ typedef enum {
 
     /* Load/store exclusive. */
     Icas_CASAL       = 0x88e0fc00,
+    Icas_LDADDAL     = 0xb8e00000,
 
     Istxp_LDXP       = 0xc8600000,
     Istxp_STXP       = 0xc8200000,
@@ -1982,15 +1983,14 @@ static const TCGOutOpQemuLdSt outop_qemu_st = {
     .out = tgen_qemu_st,
 };
 
-static void tgen_qemu_cmpxchg(TCGContext *s, TCGType type, TCGReg ret,
-                              TCGReg addr, TCGReg cmpv, TCGReg newv,
-                              MemOpIdx oi)
+/* CASAL or LDADDAL; @val is the operand that goes to memory. */
+static void tcg_out_qemu_atomic(TCGContext *s, AArch64Insn insn, TCGType type,
+                                TCGReg rs, TCGReg rt, TCGReg val,
+                                TCGReg addr, MemOpIdx oi)
 {
     TCGLabelQemuLdst *ldst;
     HostAddress h;
     TCGReg base;
-
-    tcg_debug_assert(ret == cmpv);
 
     /*
      * The address is aligned or the operation fails, so the slow path of a
@@ -2008,19 +2008,38 @@ static void tgen_qemu_cmpxchg(TCGContext *s, TCGType type, TCGReg ret,
             tcg_out_insn(s, addsub_shift, ADD, 1, base, h.base, h.index);
         }
     }
-    tcg_out_insn(s, cas, CASAL, type, ret, newv, base);
+    tcg_out_insn_cas(s, insn, type, rs, rt, base);
 
     if (ldst) {
         ldst->type = type;
-        ldst->datalo_reg = newv;
+        ldst->datalo_reg = val;
         ldst->datahi_reg = -1;
         ldst->raddr = tcg_splitwx_to_rx(s->code_ptr);
     }
 }
 
+static void tgen_qemu_cmpxchg(TCGContext *s, TCGType type, TCGReg ret,
+                              TCGReg addr, TCGReg cmpv, TCGReg newv,
+                              MemOpIdx oi)
+{
+    tcg_debug_assert(ret == cmpv);
+    tcg_out_qemu_atomic(s, Icas_CASAL, type, ret, newv, newv, addr, oi);
+}
+
 static const TCGOutOpQemuCmpxchg outop_qemu_cmpxchg = {
     .base.static_constraint = C_O1_I3(r, r, 0, r),
     .out = tgen_qemu_cmpxchg,
+};
+
+static void tgen_qemu_xadd(TCGContext *s, TCGType type, TCGReg ret,
+                           TCGReg addr, TCGReg val, MemOpIdx oi)
+{
+    tcg_out_qemu_atomic(s, Icas_LDADDAL, type, val, ret, val, addr, oi);
+}
+
+static const TCGOutOpQemuXadd outop_qemu_xadd = {
+    .base.static_constraint = C_O1_I2(r, r, r),
+    .out = tgen_qemu_xadd,
 };
 
 static void tcg_out_qemu_ldst_i128(TCGContext *s, TCGReg datalo, TCGReg datahi,

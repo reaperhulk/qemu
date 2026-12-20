@@ -23,9 +23,11 @@
 #define TCG_TARGET_HAS_fold_inputs
 #define TCG_TARGET_HAS_alu_sh
 
-/* With CASAL; see gen_inline_cmpxchg. */
+/* With CASAL and LDADDAL; see gen_inline_cmpxchg. */
 #define TCG_TARGET_HAS_qemu_cmpxchg_op
 #define TCG_TARGET_HAS_qemu_cmpxchg     (!tcg_use_softmmu && have_lse)
+#define TCG_TARGET_HAS_qemu_xadd_op
+#define TCG_TARGET_HAS_qemu_xadd        (!tcg_use_softmmu && have_lse)
 
 /*
  * Without FEAT_LSE2, we must use LDXP+STXP to implement atomic 128-bit load,

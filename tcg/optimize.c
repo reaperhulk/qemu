@@ -3384,6 +3384,7 @@ void tcg_optimize(TCGContext *s)
         case INDEX_op_qemu_st:
         case INDEX_op_qemu_st2:
         case INDEX_op_qemu_cmpxchg:
+        case INDEX_op_qemu_xadd:
             done = fold_qemu_st(&ctx, op);
             break;
         case INDEX_op_rems:

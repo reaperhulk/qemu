@@ -704,12 +704,11 @@ void tcg_gen_nonatomic_cmpxchg_chk(TCGType val_type, TCGTemp *retv,
  * their callbacks from the helper, nor for an address that is not known to
  * be aligned, which the helper may have to pass to cpu_loop_exit_atomic().
  */
-static bool gen_inline_cmpxchg(TCGType type, TCGTemp *retv, TCGv_i64 addr,
-                               TCGTemp *cmpv, TCGTemp *newv, MemOpIdx oi)
+static bool inline_atomic_ok(TCGOpcode opc, TCGType type, MemOpIdx oi)
 {
     MemOp memop = get_memop(oi);
 
-    if (!tcg_op_supported(INDEX_op_qemu_cmpxchg, type, 0) ||
+    if (!tcg_op_supported(opc, type, 0) ||
         memop_size(memop) != tcg_type_size(type) ||
         (memop & MO_BSWAP) ||
         memop_alignment_bits(memop) < (memop & MO_SIZE)) {
@@ -720,6 +719,15 @@ static bool gen_inline_cmpxchg(TCGType type, TCGTemp *retv, TCGv_i64 addr,
         return false;
     }
 #endif
+    return true;
+}
+
+static bool gen_inline_cmpxchg(TCGType type, TCGTemp *retv, TCGv_i64 addr,
+                               TCGTemp *cmpv, TCGTemp *newv, MemOpIdx oi)
+{
+    if (!inline_atomic_ok(INDEX_op_qemu_cmpxchg, type, oi)) {
+        return false;
+    }
     tcg_gen_op5(INDEX_op_qemu_cmpxchg, type, temp_arg(retv),
                 tcgv_i64_arg(addr), temp_arg(cmpv), temp_arg(newv), oi);
     return true;
@@ -932,7 +940,9 @@ static void do_nonatomic_op(TCGType type, TCGTemp *ret, TCGTemp *addr,
 
 static void do_atomic_op(TCGType type, TCGTemp *ret, TCGTemp *addr,
                          TCGTemp *val, unsigned idx, MemOp orig_memop,
-                         void * const table[])
+                         void * const table[], bool new_val,
+                         void (*gen_op)(TCGType, TCGTemp *,
+                                        TCGTemp *, TCGTemp *))
 {
     TCGv_i64 a64 = maybe_extend_addr64(addr);
     MemOp memop = orig_memop;
@@ -945,6 +955,14 @@ static void do_atomic_op(TCGType type, TCGTemp *ret, TCGTemp *addr,
 
         memop = tcg_canonicalize_memop(memop, 1, 0);
         oi = make_memop_idx(memop & ~MO_SIGN, idx);
+
+        if (gen_op == tcg_gen_add && !new_val &&
+            inline_atomic_ok(INDEX_op_qemu_xadd, type, oi)) {
+            tcg_gen_op4(INDEX_op_qemu_xadd, type, temp_arg(ret),
+                        tcgv_i64_arg(a64), temp_arg(val), oi);
+            maybe_free_addr64(a64);
+            return;
+        }
 
         gen = table[memop & (MO_SIZE | MO_BSWAP)];
         tcg_debug_assert(gen != NULL);
@@ -1048,7 +1066,8 @@ void tcg_gen_atomic_##NAME##_chk(TCGType val_type, TCGTemp *ret,        \
     tcg_debug_assert(memop_size(memop) <= tcg_type_size(val_type));     \
     tcg_debug_assert(idx < NB_MMU_MODES);                               \
     if (tcg_ctx->gen_tb->cflags & CF_PARALLEL) {                        \
-        do_atomic_op(val_type, ret, addr, val, idx, memop, table_##NAME); \
+        do_atomic_op(val_type, ret, addr, val, idx, memop, table_##NAME, \
+                     NEW, tcg_gen_##OP);                                \
     } else {                                                            \
         do_nonatomic_op(val_type, ret, addr, val, idx, memop, NEW,      \
                         tcg_gen_##OP);                                  \
@@ -1086,7 +1105,8 @@ void tcg_gen_atomic_##NAME##_chk(TCGType val_type, TCGTemp *ret,        \
     tcg_debug_assert(memop_size(memop) <= tcg_type_size(val_type));     \
     tcg_debug_assert(idx < NB_MMU_MODES);                               \
     if (tcg_ctx->gen_tb->cflags & CF_PARALLEL) {                        \
-        do_atomic_op(val_type, ret, addr, val, idx, memop, table_##NAME); \
+        do_atomic_op(val_type, ret, addr, val, idx, memop, table_##NAME, \
+                     NEW, tcg_gen_##OP);                                \
     } else {                                                            \
         do_nonatomic_op(val_type, ret, addr, val, idx, memop, NEW,      \
                         tcg_gen_##OP);                                  \

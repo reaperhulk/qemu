@@ -1075,6 +1075,12 @@ typedef struct TCGOutOpQemuCmpxchg {
                 TCGReg cmpv, TCGReg newv, MemOpIdx oi);
 } TCGOutOpQemuCmpxchg;
 
+typedef struct TCGOutOpQemuXadd {
+    TCGOutOp base;
+    void (*out)(TCGContext *s, TCGType type, TCGReg ret, TCGReg addr,
+                TCGReg val, MemOpIdx oi);
+} TCGOutOpQemuXadd;
+
 /* The constant argument of INDEX_op_alu_sh: TCGOpcode, shift, count. */
 #define TCG_ALU_SH(OPC, SH, N)  ((OPC) << 16 | (SH) << 8 | (N))
 
@@ -1234,6 +1240,9 @@ static const TCGOutOp * const all_outop[NB_OPS] = {
     OUTOP(INDEX_op_orc, TCGOutOpBinary, outop_orc),
 #ifdef TCG_TARGET_HAS_qemu_cmpxchg_op
     OUTOP(INDEX_op_qemu_cmpxchg, TCGOutOpQemuCmpxchg, outop_qemu_cmpxchg),
+#endif
+#ifdef TCG_TARGET_HAS_qemu_xadd_op
+    OUTOP(INDEX_op_qemu_xadd, TCGOutOpQemuXadd, outop_qemu_xadd),
 #endif
     OUTOP(INDEX_op_qemu_ld, TCGOutOpQemuLdSt, outop_qemu_ld),
     OUTOP(INDEX_op_qemu_ld2, TCGOutOpQemuLdSt2, outop_qemu_ld2),
@@ -2410,6 +2419,8 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
 
     case INDEX_op_qemu_cmpxchg:
         return TCG_TARGET_HAS_qemu_cmpxchg;
+    case INDEX_op_qemu_xadd:
+        return TCG_TARGET_HAS_qemu_xadd;
     case INDEX_op_alu_sh:
 #ifdef TCG_TARGET_HAS_alu_sh
         return true;
@@ -2991,6 +3002,7 @@ void tcg_dump_ops(TCGContext *s, FILE *f, bool have_prefs)
             case INDEX_op_qemu_ld2:
             case INDEX_op_qemu_st2:
             case INDEX_op_qemu_cmpxchg:
+            case INDEX_op_qemu_xadd:
                 {
                     const char *s_al, *s_tlb, *s_op, *s_at;
                     int32_t ofs = (uint64_t)op->args[k] >> 32;
@@ -4232,6 +4244,7 @@ static void fold_inputs_pass(TCGContext *s)
         case INDEX_op_st:
         case INDEX_op_qemu_st:
         case INDEX_op_qemu_cmpxchg: /* the address */
+        case INDEX_op_qemu_xadd:
             nb_zext = 1;
             break;
         default:
@@ -4239,7 +4252,8 @@ static void fold_inputs_pass(TCGContext *s)
         }
 
 #ifdef TCG_TARGET_I32_ZERO_EXTENDED
-        if (type == TCG_TYPE_I64 || op->opc == INDEX_op_qemu_cmpxchg) {
+        if (type == TCG_TYPE_I64 || op->opc == INDEX_op_qemu_cmpxchg ||
+            op->opc == INDEX_op_qemu_xadd) {
             for (int i = nb_o; i < nb_o + nb_zext; i++) {
                 FoldInfo *fi = &info[temp_idx(arg_temp(op->args[i]))];
 
@@ -8148,6 +8162,14 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
         s->qemu_ldst_ofs = 0;
         outop_qemu_cmpxchg.out(s, type, new_args[0], new_args[1],
                                new_args[2], new_args[3], new_args[4]);
+        break;
+#endif
+
+#ifdef TCG_TARGET_HAS_qemu_xadd_op
+    case INDEX_op_qemu_xadd:
+        s->qemu_ldst_ofs = 0;
+        outop_qemu_xadd.out(s, type, new_args[0], new_args[1],
+                            new_args[2], new_args[3]);
         break;
 #endif
 

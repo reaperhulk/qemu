@@ -55,6 +55,9 @@
 #ifndef TCG_TARGET_HAS_qemu_cmpxchg
 #define TCG_TARGET_HAS_qemu_cmpxchg     0
 #endif
+#ifndef TCG_TARGET_HAS_qemu_xadd
+#define TCG_TARGET_HAS_qemu_xadd        0
+#endif
 #ifndef TCG_TARGET_HAS_v64
 #define TCG_TARGET_HAS_v64              0
 #endif
