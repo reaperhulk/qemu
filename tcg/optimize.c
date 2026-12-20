@@ -3383,9 +3383,13 @@ void tcg_optimize(TCGContext *s)
             break;
         case INDEX_op_qemu_st:
         case INDEX_op_qemu_st2:
+            done = fold_qemu_st(&ctx, op);
+            break;
         case INDEX_op_qemu_cmpxchg:
         case INDEX_op_qemu_xadd:
-            done = fold_qemu_st(&ctx, op);
+            /* These also have an output, which must be forgotten. */
+            fold_qemu_st(&ctx, op);
+            done = finish_folding(&ctx, op);
             break;
         case INDEX_op_rems:
         case INDEX_op_remu:
