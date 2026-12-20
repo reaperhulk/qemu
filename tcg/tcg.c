@@ -4026,11 +4026,12 @@ static void loop_pass(TCGContext *s)
     bool *first, *written, *stale, needs_env = false;
     int nb = 0, max;
 
+    s->nb_loop_regs = 0;
+    s->loop_exit = NULL;
+    s->loop_top = NULL;
     if (!back) {
         return;
     }
-    s->nb_loop_regs = 0;
-    s->loop_exit = NULL;
 
     head = QTAILQ_FIRST(&s->ops);
     while (head && head->opc != INDEX_op_insn_start) {
@@ -7477,6 +7478,46 @@ static void tcg_reg_alloc_cbranch(TCGContext *s, const TCGOp *op,
 #ifdef TCG_TARGET_HAS_loop_tb
 static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op);
 
+/*
+ * In a loop, put a new value of a global where the loop starts with it, to
+ * have fewer moves at the end.  Look through a move that follows at once.
+ * Return -1 if that register is not free.
+ */
+static int tcg_loop_output_reg(TCGContext *s, const TCGOp *op, TCGTemp *ts,
+                               TCGRegSet regs)
+{
+    TCGTemp *g = ts, *old;
+
+    if (!s->loop_top) {
+        return -1;
+    }
+    if (ts->kind != TEMP_GLOBAL) {
+        const TCGOp *next = QTAILQ_NEXT(op, link);
+
+        if (!next || next->opc != INDEX_op_mov ||
+            arg_temp(next->args[1]) != ts || !(next->life & (DEAD_ARG << 1))) {
+            return -1;
+        }
+        g = arg_temp(next->args[0]);
+    }
+    for (int i = 0; i < s->nb_loop_regs; i++) {
+        if (s->loop_regs[i].ts == g) {
+            TCGReg reg = s->loop_regs[i].reg;
+
+            old = s->reg_to_temp[reg];
+            if (!tcg_regset_test_reg(regs, reg) || (old && old != g)) {
+                return -1;
+            }
+            if (old && g != ts) {
+                /* The move is about to replace this value. */
+                set_temp_val_nonreg(s, g, TEMP_VAL_DEAD);
+            }
+            return reg;
+        }
+    }
+    return -1;
+}
+
 static void tcg_reg_alloc_loop_head(TCGContext *s)
 {
     tcg_reg_alloc_bb_end(s, s->reserved_regs);
@@ -7585,6 +7626,7 @@ static void tcg_reg_alloc_loop_back(TCGContext *s, const TCGOp *op)
 
     tcg_out_loop_back(s, s->loop_top, offsetof(CPUState, neg.icount_decr.u32) -
                                       sizeof(CPUState));
+    s->loop_top = NULL;
 
     /* A request to exit: as if at the start of the TB. */
     for (int i = 0; i < s->nb_loop_regs; i++) {
@@ -8239,7 +8281,22 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
             case 0: /* not paired */
                 if (arg_ct->oalias && !const_args[arg_ct->alias_index]) {
                     reg = new_args[arg_ct->alias_index];
-                } else if (arg_ct->newreg) {
+                    break;
+                }
+#ifdef TCG_TARGET_HAS_loop_tb
+                /* A load that faults does not change its output. */
+                if (!lazy_globals || op->opc == INDEX_op_qemu_ld) {
+                    int home = tcg_loop_output_reg(s, op, ts, arg_ct->regs &
+                        ~(o_allocated_regs | s->reserved_regs |
+                          (arg_ct->newreg ? i_allocated_regs : 0)));
+
+                    if (home >= 0) {
+                        reg = home;
+                        break;
+                    }
+                }
+#endif
+                if (arg_ct->newreg) {
                     reg = tcg_reg_alloc(s, arg_ct->regs,
                                         i_allocated_regs | o_allocated_regs,
                                         output_pref(op, k), ts->indirect_base);
