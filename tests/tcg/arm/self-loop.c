@@ -15,6 +15,8 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+
 extern char loop_start[], loop_end[];
 uint32_t spin(uint32_t n, uint32_t *sum);
 asm(".pushsection .text\n.arm\n.balign 64\n.type spin,%function\n"
@@ -45,6 +47,27 @@ asm(".pushsection .text\n.arm\n.balign 64\n.type walk,%function\n"
     "mov r1, r2\n cmp r1, r0\n bne 1b\n"
     "bx lr\n.popsection\n");
 
+/*
+ * Add up words of @p and @q, in a loop that needs most registers.  Each turn
+ * writes r6 and ip at its start and at its end, and does not read what they
+ * were before.  Store r6, the number of turns and ip to @out.
+ */
+extern char many_p[], many_q[], many_out[];
+void many(uint32_t n, uint32_t *p, uint32_t *q, uint32_t *out);
+asm(".pushsection .text\n.arm\n.balign 64\n.type many,%function\n"
+    "many: push {r3-r11, lr}\n mov r6, #100\n mov ip, #200\n"
+    "mov r4, #1\n mov r5, #2\n mov r7, #3\n mov r8, #4\n mov r9, #5\n"
+    "mov r10, #6\n mov r11, #0\n b many_p\n"
+    "many_p: ldr r6, [r1], #4\n"
+    "many_q: ldr ip, [r2], #4\n"
+    "add r4, r4, r6\n eor r5, r5, ip\n add r7, r7, r4\n add r8, r8, r5\n"
+    "eor r9, r9, r7\n add r10, r10, r8\n add r11, r11, #1\n"
+    "eor r4, r4, r9\n eor r5, r5, r10\n add r7, r7, r5\n add r8, r8, r4\n"
+    "eor r6, r4, r8\n eor ip, r5, r7\n"
+    "subs r0, r0, #1\n bne many_p\n"
+    "many_out: ldr r3, [sp]\n stm r3, {r6, r11, ip}\n"
+    "pop {r3-r11, pc}\n.popsection\n");
+
 static volatile int in_loop, stop, errors;
 static uint32_t total;
 
@@ -64,6 +87,11 @@ static void on_segv(int sig, siginfo_t *si, void *uc_)
     mcontext_t *mc = &((ucontext_t *)uc_)->uc_mcontext;
     uint32_t done = fault_page - (uint32_t *)mc->arm_r1, want;
 
+    if (mc->arm_pc == (uintptr_t)many_p || mc->arm_pc == (uintptr_t)many_q) {
+        /* The code there stores what the registers are now. */
+        mc->arm_pc = (uintptr_t)many_out;
+        return;
+    }
     /* r1 is at the bad page: that many loads were good. */
     assert(si->si_addr == fault_page && !done);
     if (mc->arm_pc == (uintptr_t)walk_load) {
@@ -98,6 +126,45 @@ static void test_faults(void)
             walk(0x80000000 + 2 * i, fault_page - fault_n);
             walk(2 * fault_n + 2, fault_page - fault_n);
             walk_cmp(fault_page + 1 + i, fault_page - fault_n);
+        }
+    }
+
+    for (int i = 0; i < size / 4; i++) {
+        ((uint32_t *)p)[i] = 1000 + i;
+    }
+    for (int np = 0; np < 6; np++) {
+        for (int nq = 0; nq < 6; nq++) {
+            for (int n = 1; n < 7; n++) {
+                uint32_t r4 = 1, r5 = 2, r6 = 100, r7 = 3, r8 = 4, r9 = 5;
+                uint32_t r10 = 6, ip = 200, turns = 0, out[3];
+
+                while (turns < n && turns < np) {
+                    r6 = fault_page[turns - np];
+                    if (turns == nq) {
+                        break;
+                    }
+                    ip = fault_page[turns - nq];
+                    r4 += r6;
+                    r5 ^= ip;
+                    r7 += r4;
+                    r8 += r5;
+                    r9 ^= r7;
+                    r10 += r8;
+                    r4 ^= r9;
+                    r5 ^= r10;
+                    r7 += r5;
+                    r8 += r4;
+                    r6 = r4 ^ r8;
+                    ip = r5 ^ r7;
+                    turns++;
+                }
+                many(n, fault_page - np, fault_page - nq, out);
+                if (out[0] != r6 || out[1] != turns || out[2] != ip) {
+                    printf("%d words, %d words, %d turns: %u %u %u\n",
+                           np, nq, n, out[0], out[1], out[2]);
+                    errors++;
+                }
+            }
         }
     }
     signal(SIGSEGV, SIG_DFL);
