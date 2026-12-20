@@ -446,7 +446,10 @@ struct TCGContext {
     void *code_gen_ptr;
     void *data_gen_ptr;
 
-    /* Threshold to flush the translated code buffer.  */
+    /*
+     * Threshold to flush the translated code buffer.  This goes down when
+     * tcg_region_move_to_end() takes space at the end.
+     */
     void *code_gen_highwater;
 
     /* Track which vCPU triggers events */
@@ -563,6 +566,18 @@ extern ptrdiff_t tcg_splitwx_diff;
 extern TCGv_env tcg_env;
 
 bool in_code_gen_buffer(const void *p);
+
+/**
+ * tcg_region_move_to_end: move data away from the code
+ * @s: the context whose region to use
+ * @data: data that starts in the free space of the region
+ * @size: the size of @data
+ *
+ * Move @data to the end of the free space.  It stays there until the region
+ * is reset, or until the caller restores @s->code_gen_highwater.
+ * Returns the new address.
+ */
+void *tcg_region_move_to_end(TCGContext *s, const void *data, size_t size);
 
 /*
  * User mode only: guest loads and stores that are inline code do not write
