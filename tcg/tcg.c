@@ -7402,6 +7402,42 @@ static TCGLifeData op_input_life(const TCGOp *op, TCGArg arg, int n)
     return 0;
 }
 
+/* Before @op, do @a and @b have the same value, because of movs? */
+static bool same_value_before(const TCGOp *op, TCGArg a, TCGArg b)
+{
+    for (int n = 0; a != b; n++) {
+        const TCGOpDef *def;
+
+        op = QTAILQ_PREV(op, link);
+        if (!op || n == 32) {
+            return false;
+        }
+        if (op->opc == INDEX_op_insn_start) {
+            continue;
+        }
+        def = &tcg_op_defs[op->opc];
+        if (op->opc == INDEX_op_call || op->opc == INDEX_op_discard ||
+            (def->flags & (TCG_OPF_BB_END | TCG_OPF_BB_EXIT))) {
+            return false;
+        }
+        for (int i = 0; i < def->nb_oargs; i++) {
+            TCGArg o = op->args[i];
+
+            if (o == a || o == b) {
+                if (op->opc != INDEX_op_mov || TCGOP_TYPE(op) != TCG_TYPE_I32) {
+                    return false;
+                }
+                if (o == a) {
+                    a = op->args[1];
+                } else {
+                    b = op->args[1];
+                }
+            }
+        }
+    }
+    return true;
+}
+
 /*
  * @op, the last use of the constant @arg in its basic block, goes away.
  * If there is an earlier one, the constant has to die there.
@@ -7437,7 +7473,8 @@ static void const_dies_before(TCGOp *op, TCGArg arg)
 /*
  * Guests with flags like Arm's compute them for a subtraction in pieces:
  *     d = a - b;  (z = d;)  c = a >= b;  v = d ^ a;  t = a ^ b;  v = v & t
- * Hosts that set such flags need fewer insns.  Run this after
+ * Hosts that set such flags need fewer insns.  The result may replace an
+ * input of the subtraction, if the rest uses a copy of that.  Run this after
  * liveness_pass_1, which has removed the flags that nothing reads.
  * Return true if it must run again.
  */
@@ -7469,7 +7506,8 @@ static bool sub_flags_pass(TCGContext *s)
                 continue;
             }
         }
-        if (!d || TCGOP_TYPE(d) != TCG_TYPE_I32 || d->args[1] != a ||
+        if (!d || (d->opc != INDEX_op_add && d->opc != INDEX_op_sub) ||
+            TCGOP_TYPE(d) != TCG_TYPE_I32 ||
             d->args[0] == a || d->args[0] == b ||
             arg_temp(a)->kind == TEMP_CONST) {
             continue;
@@ -7480,8 +7518,15 @@ static bool sub_flags_pass(TCGContext *s)
                 (uint32_t)(arg_temp(b)->val + arg_temp(d->args[2])->val)) {
                 continue;
             }
-        } else if (d->opc != INDEX_op_sub || d->args[2] != b) {
+        } else if (d->args[2] != b) {
             continue;
+        }
+        if (d->args[1] != a) {
+            if (!same_value_before(d, d->args[1], a)) {
+                continue;
+            }
+            /* The last use of d->args[1] may go away. */
+            changes = true;
         }
 
         /* An overflow flag may follow. */
