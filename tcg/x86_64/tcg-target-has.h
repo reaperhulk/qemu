@@ -81,6 +81,8 @@
 
 #define TCG_TARGET_HAS_qemu_cmpxchg_op
 #define TCG_TARGET_HAS_qemu_cmpxchg     (!tcg_use_softmmu)
+#define TCG_TARGET_HAS_qemu_xadd_op
+#define TCG_TARGET_HAS_qemu_xadd        (!tcg_use_softmmu)
 
 #define TCG_TARGET_deposit_valid(type, ofs, len) \
     ((ofs) == 0 && ((len) == 8 || (len) == 16))

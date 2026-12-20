@@ -55,6 +55,7 @@ typedef enum {
  */
 #define TCG_TARGET_HAS_INLINE_QEMU_LDST
 #define TCG_TARGET_HAS_loop_tb
+#define TCG_TARGET_LOOP_SCRATCH_REGS  6
 #define TCG_TARGET_NB_FAULT_REGS  32    /* X0 to X30, and SP */
 
 /*

@@ -265,6 +265,7 @@ static bool tcg_target_const_match(int64_t val, int ct,
 #define OPC_CALL_Jz	(0xe8)
 #define OPC_CMOVCC      (0x40 | P_EXT)  /* ... plus condition code */
 #define OPC_CMPXCHG_EvGv (0xb1 | P_EXT)
+#define OPC_XADD_EvGv   (0xc1 | P_EXT)
 #define OPC_CMP_GvEv	(OPC_ARITH_GvEv | (ARITH_CMP << 3))
 #define OPC_DEC_r32	(0x48)
 #define OPC_IMUL_GvEv	(0xaf | P_EXT)
@@ -2010,6 +2011,48 @@ static void tcg_out_pair_to_vec(TCGContext *s, TCGType type,
 }
 
 /*
+ * Whether the slow path of a user-mode access is only for addresses that the
+ * guest may not use, so that it can raise a host signal.
+ */
+static bool ldst_align_is_trap(MemOp opc, TCGAtomAlign aa)
+{
+    return !tcg_use_softmmu && tcg_lazy_globals && (opc & MO_SIZE) <= MO_64 &&
+           aa.align == memop_alignment_bits(opc);
+}
+
+/*
+ * Whether a guest load or store of @opc may call a helper.  With softmmu
+ * the TLB miss path calls one.  In user mode the only slow path is the
+ * alignment check of prepare_host_addr.  If there is none, or it raises a
+ * signal, then the operation is inline code, and the register allocator need
+ * not treat it as a call.
+ */
+static bool tcg_target_qemu_ldst_may_call(TCGContext *s, MemOp opc)
+{
+    TCGAtomAlign aa;
+
+    if (tcg_use_softmmu) {
+        return true;
+    }
+    aa = atom_and_align_for_opc(s, opc, MO_ATOM_WITHIN16,
+                                (opc & MO_SIZE) == MO_128);
+    return aa.align != 0 && !ldst_align_is_trap(opc, aa);
+}
+
+/* Raise a signal from which host_signal_align_trap() finds the access. */
+static void tcg_out_align_trap(TCGContext *s, TCGLabelQemuLdst *l)
+{
+    /* The access is directly after the branch with the displacement. */
+    const tcg_insn_unit *insn = l->label_ptr[0] + 4;
+    ptrdiff_t dist = s->code_ptr - insn;
+
+    tcg_out8(s, TCG_X86_ALIGN_TRAP);
+    tcg_out8(s, l->addr_reg | (l->is_ld ? 0 : TCG_X86_ALIGN_TRAP_WRITE));
+    tcg_out32(s, l->addr_ofs);
+    tcg_out32(s, dist);
+}
+
+/*
  * Generate code for the slow path for a load at the end of block
  */
 static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
@@ -2021,6 +2064,11 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
     tcg_patch32(label_ptr[0], s->code_ptr - label_ptr[0] - 4);
     if (label_ptr[1]) {
         tcg_patch32(label_ptr[1], s->code_ptr - label_ptr[1] - 4);
+    }
+
+    if (!tcg_target_qemu_ldst_may_call(s, opc)) {
+        tcg_out_align_trap(s, l);
+        return true;
     }
 
     tcg_out_ld_helper_args(s, l, &ldst_helper_param);
@@ -2043,6 +2091,11 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
     tcg_patch32(label_ptr[0], s->code_ptr - label_ptr[0] - 4);
     if (label_ptr[1]) {
         tcg_patch32(label_ptr[1], s->code_ptr - label_ptr[1] - 4);
+    }
+
+    if (!tcg_target_qemu_ldst_may_call(s, opc)) {
+        tcg_out_align_trap(s, l);
+        return true;
     }
 
     tcg_out_st_helper_args(s, l, &ldst_helper_param);
@@ -2182,30 +2235,17 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
         ldst->is_ld = is_ld;
         ldst->oi = oi;
         ldst->addr_reg = addr;
+        ldst->addr_ofs = h->ofs;
 
         /* jne slow_path */
         jcc = tcg_out_cmp(s, TCG_COND_TSTNE, addr, a_mask, true, false);
         tcg_out_opc(s, OPC_JCC_long + jcc, 0, 0, 0);
         ldst->label_ptr[0] = s->code_ptr;
         s->code_ptr += 4;
+        s->lazy_insn = tcg_current_code_size(s);
     }
 
     return ldst;
-}
-
-/*
- * Whether a guest load or store of @opc may call a helper.  With softmmu
- * the TLB miss path calls one.  In user mode the only slow path is the
- * alignment check of prepare_host_addr, so without one the operation is
- * inline code, and the register allocator need not treat it as a call.
- */
-static bool tcg_target_qemu_ldst_may_call(TCGContext *s, MemOp opc)
-{
-    if (tcg_use_softmmu) {
-        return true;
-    }
-    return atom_and_align_for_opc(s, opc, MO_ATOM_WITHIN16,
-                                  (opc & MO_SIZE) == MO_128).align != 0;
 }
 
 /*
@@ -2627,6 +2667,34 @@ static const TCGOutOpQemuCmpxchg outop_qemu_cmpxchg = {
     .out = tgen_qemu_cmpxchg,
 };
 
+static void tgen_qemu_xadd(TCGContext *s, TCGType type, TCGReg ret,
+                           TCGReg addr, TCGReg val, MemOpIdx oi)
+{
+    TCGLabelQemuLdst *ldst;
+    HostAddress h;
+
+    tcg_debug_assert(ret == val);
+    /* As for tgen_qemu_cmpxchg. */
+    ldst = prepare_host_addr(s, &h, addr, oi, false);
+
+    tcg_out8(s, 0xf0); /* lock */
+    tcg_out_modrm_sib_offset(s, OPC_XADD_EvGv + h.seg +
+                             (type == TCG_TYPE_I64 ? P_REXW : 0),
+                             val, h.base, h.index, 0, h.ofs);
+
+    if (ldst) {
+        ldst->type = type;
+        ldst->datalo_reg = val;
+        ldst->datahi_reg = -1;
+        ldst->raddr = tcg_splitwx_to_rx(s->code_ptr);
+    }
+}
+
+static const TCGOutOpQemuXadd outop_qemu_xadd = {
+    .base.static_constraint = C_O1_I2(r, r, 0),
+    .out = tgen_qemu_xadd,
+};
+
 /*
  * Return true if the code for @op does not change CF while carry_live.
  * INDEX_op_mul may be listed if INDEX_op_mulu2 does not change it.
@@ -2691,6 +2759,16 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
     set_jmp_insn_offset(s, which);
     tcg_out32(s, 0);
     set_jmp_reset_offset(s, which);
+}
+
+/* Jump back to @top unless the 32-bit value at env + @ofs is negative. */
+static void tcg_out_loop_back(TCGContext *s, const tcg_insn_unit *top,
+                              intptr_t ofs)
+{
+    tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, ofs);
+    tcg_out8(s, 0);
+    tcg_out_opc(s, OPC_JCC_long + JCC_JGE, 0, 0, 0);
+    tcg_out32(s, top - s->code_ptr - 4);
 }
 
 static void tcg_out_goto_ptr(TCGContext *s, TCGReg a0)

@@ -4260,7 +4260,6 @@ static void loop_pass(TCGContext *s)
     s->gen_tb->loops = false;
     s->gen_tb->fast_start = s->gen_tb->fast_end = 0;
 #ifdef TCG_TARGET_HAS_loop_tb
-    enum { SCRATCH_REGS = 6 };
     TCGOp *back = s->loop_op, *op, *next, *head;
     bool *first, *written, *stale, needs_env = false;
     int nb = 0, max;
@@ -4329,7 +4328,7 @@ static void loop_pass(TCGContext *s)
     }
 
     max = ctpop64(tcg_target_available_regs[TCG_TYPE_I64] &
-                  ~s->reserved_regs) - SCRATCH_REGS;
+                  ~s->reserved_regs) - TCG_TARGET_LOOP_SCRATCH_REGS;
     for (int pass = 0; pass < 3; pass++) {
         for (int i = 0; i < s->nb_globals && nb < max; i++) {
             TCGTemp *ts = &s->temps[i];

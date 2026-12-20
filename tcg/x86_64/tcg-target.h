@@ -112,6 +112,19 @@ typedef enum {
  *   tcg_target_qemu_ldst_fault_keeps_regs().
  */
 #define TCG_TARGET_HAS_INLINE_QEMU_LDST
+#define TCG_TARGET_HAS_loop_tb
+#define TCG_TARGET_LOOP_SCRATCH_REGS  5
 #define TCG_TARGET_NB_FAULT_REGS  16    /* RAX to R15 */
+
+/*
+ * For a misaligned user-mode access that the guest does not allow.  HLT is
+ * privileged, so it raises SIGSEGV.  We use it for nothing else.  After it:
+ * 1 byte: the address register, with bit 7 set for a write;
+ * 4 bytes: a constant to add to the address;
+ * 4 bytes: the distance from the insn of the access to the HLT.
+ * See host_signal_align_trap().
+ */
+#define TCG_X86_ALIGN_TRAP        0xf4
+#define TCG_X86_ALIGN_TRAP_WRITE  0x80
 
 #endif

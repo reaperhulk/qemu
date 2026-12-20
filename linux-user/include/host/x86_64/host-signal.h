@@ -10,6 +10,7 @@
 #ifndef X86_64_HOST_SIGNAL_H
 #define X86_64_HOST_SIGNAL_H
 
+#include "qemu/bswap.h"
 #include "tcg/tcg.h"
 
 /* The third argument to a SA_SIGINFO handler is ucontext_t. */
@@ -45,6 +46,28 @@ static inline void host_signal_fault_regs(host_sigcontext *uc,
         regs->reg[i] = uc->uc_mcontext.gregs[map[i]];
     }
     regs->carry = uc->uc_mcontext.gregs[REG_EFL] & 1;
+}
+
+/*
+ * If the fault at @uc, in generated code, was raised by the backend for a
+ * misaligned guest access, set the pc to the insn that would have done the
+ * access, and return true with the guest address and kind of the access.
+ */
+#define HOST_SIGNAL_ALIGN_TRAP
+static inline bool host_signal_align_trap(host_sigcontext *uc,
+                                          uint64_t *addr, bool *is_write)
+{
+    const uint8_t *pc = (const uint8_t *)uc->uc_mcontext.gregs[REG_RIP];
+    TCGFaultRegs regs;
+
+    if (pc[0] != TCG_X86_ALIGN_TRAP) {
+        return false;
+    }
+    host_signal_fault_regs(uc, &regs);
+    *addr = regs.reg[pc[1] & 15] + ldl_he_p(pc + 2);
+    *is_write = pc[1] & TCG_X86_ALIGN_TRAP_WRITE;
+    uc->uc_mcontext.gregs[REG_RIP] = (uintptr_t)(pc - ldl_he_p(pc + 6));
+    return true;
 }
 #endif
 
