@@ -31,6 +31,7 @@
 #ifdef CONFIG_TCG
 #include "exec/translation-block.h"
 #include "accel/tcg/cpu-ops.h"
+#include "tcg/tcg.h"
 #endif /* CONFIG_TCG */
 #include "internals.h"
 #include "cpu-features.h"
@@ -101,12 +102,34 @@ void arm_cpu_synchronize_from_tb(CPUState *cs,
     }
 }
 
+/* Compute the flags that a loop has left for its end, see TCG_LOOP_CMP_*. */
+static void arm_loop_cmp(CPUARMState *env)
+{
+    uint32_t cmp = env->loop_cmp;
+    uint32_t a = *(uint32_t *)((void *)env + TCG_LOOP_CMP_A(cmp));
+    uint32_t b = TCG_LOOP_CMP_B(cmp);
+
+    if (!(cmp & TCG_LOOP_CMP_CONST)) {
+        b = *(uint32_t *)((void *)env + b);
+    }
+    if (cmp & TCG_LOOP_CMP_WROTE_A) {
+        a += b;
+    }
+    env->NF = env->ZF = a - b;
+    env->CF = a >= b;
+    env->VF = (env->NF ^ a) & (a ^ b);
+    env->loop_cmp = 0;
+}
+
 void arm_restore_state_to_opc(CPUState *cs,
                               const TranslationBlock *tb,
                               const uint64_t *data)
 {
     CPUARMState *env = cpu_env(cs);
 
+    if (env->loop_cmp) {
+        arm_loop_cmp(env);
+    }
     if (is_a64(env)) {
         if (tb_cflags(tb) & CF_PCREL) {
             env->pc = (env->pc & TARGET_PAGE_MASK) | data[0];

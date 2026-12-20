@@ -388,6 +388,20 @@ typedef struct TCGFaultRegs {
  * How to compute, if a guest load or store faults, globals that only a
  * fault can make visible and that generated code therefore does not compute.
  */
+/*
+ * In env while a loop runs whose flags are only computed when it ends:
+ * 0, or the last iteration set the flags of "a - b", where a is the 32-bit
+ * global at TCG_LOOP_CMP_A in env, plus b if TCG_LOOP_CMP_WROTE_A, and b is
+ * the global at offset TCG_LOOP_CMP_B, or TCG_LOOP_CMP_B itself if
+ * TCG_LOOP_CMP_CONST.
+ */
+#define TCG_LOOP_CMP_VALID      1
+#define TCG_LOOP_CMP_WROTE_A    2
+#define TCG_LOOP_CMP_CONST      4
+#define TCG_LOOP_CMP_MAX        0x3fff
+#define TCG_LOOP_CMP_A(X)       (((X) >> 3) & TCG_LOOP_CMP_MAX)
+#define TCG_LOOP_CMP_B(X)       ((X) >> 17)
+
 typedef struct TCGFaultRecipe {
     TCGTemp *carry;          /* global that is the host carry, or NULL */
     bool carry_dies;         /* nothing after the access needs the carry */
@@ -468,7 +482,13 @@ struct TCGContext {
     /* The loop from the end of this TB to its start, see loop_pass(). */
     TCGOp *loop_op;             /* INDEX_op_loop_back, or NULL */
     TCGLabel *loop_exit;        /* where the branch before loop_op goes */
+    TCGLabel *loop_req;         /* where a request to exit goes */
     const void *loop_top;
+    /* The globals that a guest compare sets; none if offset is 0. */
+    struct {
+        int n, z, c, v;         /* index in temps */
+        intptr_t offset;        /* in env, of a uint32_t TCG_LOOP_CMP_* */
+    } loop_cmp;
     int nb_loop_regs;
     struct {
         TCGTemp *ts;

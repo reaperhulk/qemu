@@ -73,6 +73,13 @@ void arm_translate_init(void)
     cpu_VF = tcg_global_mem_new_i32(tcg_env, offsetof(CPUARMState, VF), "VF");
     tcgv_i32_temp(cpu_VF)->only_sign = true;
     cpu_ZF = tcg_global_mem_new_i32(tcg_env, offsetof(CPUARMState, ZF), "ZF");
+#ifdef TCG_TARGET_HAS_loop_tb
+    tcg_ctx->loop_cmp.n = temp_idx(tcgv_i32_temp(cpu_NF));
+    tcg_ctx->loop_cmp.z = temp_idx(tcgv_i32_temp(cpu_ZF));
+    tcg_ctx->loop_cmp.c = temp_idx(tcgv_i32_temp(cpu_CF));
+    tcg_ctx->loop_cmp.v = temp_idx(tcgv_i32_temp(cpu_VF));
+    tcg_ctx->loop_cmp.offset = offsetof(CPUARMState, loop_cmp);
+#endif
 
     cpu_exclusive_addr = tcg_global_mem_new_i64(tcg_env,
         offsetof(CPUARMState, exclusive_addr), "exclusive_addr");

@@ -4241,6 +4241,294 @@ static void guest_slot_pass(TCGContext *s)
 #endif
 }
 
+#ifdef TCG_TARGET_HAS_loop_tb
+static TCGArg loop_const(TCGContext *s, int64_t val)
+{
+    return temp_arg(tcg_constant_internal(TCG_TYPE_I32, val));
+}
+
+static TCGOp *loop_op3(TCGContext *s, TCGOp *before, TCGOpcode opc,
+                       TCGArg o, TCGArg a, TCGArg b)
+{
+    TCGOp *op = tcg_op_insert_before(s, before, opc, TCG_TYPE_I32, 3);
+
+    op->args[0] = o;
+    op->args[1] = a;
+    op->args[2] = b;
+    return op;
+}
+
+static void loop_mov(TCGContext *s, TCGOp *before, TCGArg o, TCGArg a)
+{
+    TCGOp *op = tcg_op_insert_before(s, before, INDEX_op_mov,
+                                     TCG_TYPE_I32, 2);
+
+    op->args[0] = o;
+    op->args[1] = a;
+}
+
+/* Is @op "args[0] = x OPC y" for I32, in either order? */
+static bool loop_op_is(const TCGOp *op, TCGOpcode opc, TCGArg x, TCGArg y)
+{
+    return op && op->opc == opc && TCGOP_TYPE(op) == TCG_TYPE_I32 &&
+           ((op->args[1] == x && op->args[2] == y) ||
+            (op->args[1] == y && op->args[2] == x));
+}
+
+static TCGOp *loop_next_op(TCGOp *op)
+{
+    do {
+        op = QTAILQ_NEXT(op, link);
+    } while (op && op->opc == INDEX_op_insn_start);
+    return op;
+}
+
+/* Before @before, compute the flags of the last iteration. */
+static void loop_out_cmp(TCGContext *s, TCGOp *before, TCGArg a, TCGArg b,
+                         bool wrote_a)
+{
+    TCGArg n = temp_arg(&s->temps[s->loop_cmp.n]);
+    TCGArg v = temp_arg(&s->temps[s->loop_cmp.v]);
+    TCGArg t = temp_arg(tcg_temp_new_internal(TCG_TYPE_I32, TEMP_EBB));
+    TCGArg x = temp_arg(tcg_temp_new_internal(TCG_TYPE_I32, TEMP_EBB));
+    TCGOp *op;
+
+    if (wrote_a) {
+        loop_op3(s, before, INDEX_op_add, t, a, b);
+    } else {
+        loop_mov(s, before, t, a);
+    }
+    if (arg_temp(b)->kind == TEMP_CONST) {
+        loop_op3(s, before, INDEX_op_add, n, t,
+                 loop_const(s, -(int32_t)arg_temp(b)->val));
+    } else {
+        loop_op3(s, before, INDEX_op_sub, n, t, b);
+    }
+    loop_mov(s, before, temp_arg(&s->temps[s->loop_cmp.z]), n);
+    op = tcg_op_insert_before(s, before, INDEX_op_setcond, TCG_TYPE_I32, 4);
+    op->args[0] = temp_arg(&s->temps[s->loop_cmp.c]);
+    op->args[1] = t;
+    op->args[2] = b;
+    op->args[3] = TCG_COND_GEU;
+    loop_op3(s, before, INDEX_op_xor, v, n, t);
+    loop_op3(s, before, INDEX_op_xor, x, t, b);
+    loop_op3(s, before, INDEX_op_and, v, v, x);
+    loop_op3(s, before, INDEX_op_st, loop_const(s, 0),
+             tcgv_ptr_arg(tcg_env), s->loop_cmp.offset);
+}
+
+/*
+ * If a loop ends with a compare and a branch, and nothing else in it uses
+ * the flags, then compute them only when the loop ends.  Each iteration
+ * notes in env what it compared: if a guest access faults in a later one,
+ * the target computes the flags from that, as both values are still there.
+ */
+static void loop_cmp_pass(TCGContext *s, TCGOp *head, TCGOp *back,
+                          const bool *first, bool *written)
+{
+    const int flags[4] = {
+        s->loop_cmp.n, s->loop_cmp.z, s->loop_cmp.c, s->loop_cmp.v
+    };
+    TCGArg n = temp_arg(&s->temps[s->loop_cmp.n]);
+    TCGArg z = temp_arg(&s->temps[s->loop_cmp.z]);
+    TCGArg c = temp_arg(&s->temps[s->loop_cmp.c]);
+    TCGArg v = temp_arg(&s->temps[s->loop_cmp.v]);
+    TCGOp *brcond = QTAILQ_PREV(back, link);
+    TCGOp *exit = QTAILQ_NEXT(back, link);
+    TCGOp *sub, *op, *last, *next;
+    TCGTemp *tmp[4], *ta, *tb;
+    TCGArg a, b, x;
+    bool wrote_a = false, done = false, only_nz = true;
+    uint32_t desc;
+    int64_t val;
+    TCGLabel *l;
+
+    if (!s->loop_cmp.offset || !op_is_loop_exit(brcond)) {
+        return;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (first[flags[i]] || !written[flags[i]]) {
+            return;
+        }
+    }
+
+    /* The branch is the only one to its label, directly after the loop. */
+    l = arg_label(brcond->args[3]);
+    while (exit && exit->opc != INDEX_op_set_label) {
+        exit = QTAILQ_NEXT(exit, link);
+    }
+    if (!exit || arg_label(exit->args[0]) != l ||
+        QSIMPLEQ_EMPTY(&l->branches) ||
+        QSIMPLEQ_NEXT(QSIMPLEQ_FIRST(&l->branches), next)) {
+        return;
+    }
+
+    /* Find the compare: the last op that sets N. */
+    for (sub = brcond; sub != head; sub = QTAILQ_PREV(sub, link)) {
+        const TCGOpDef *def = &tcg_op_defs[sub->opc];
+
+        if (sub->opc == INDEX_op_insn_start) {
+            continue;
+        }
+        if (sub != brcond && (def->flags & (TCG_OPF_SIDE_EFFECTS |
+                                            TCG_OPF_BB_END |
+                                            TCG_OPF_COND_BRANCH))) {
+            return;
+        }
+        if (def->nb_oargs && sub->args[0] == n) {
+            break;
+        }
+    }
+    if (sub == head || TCGOP_TYPE(sub) != TCG_TYPE_I32) {
+        return;
+    }
+    a = sub->args[1];
+    b = sub->args[2];
+    if (sub->opc == INDEX_op_add && arg_temp(b)->kind == TEMP_CONST) {
+        b = loop_const(s, -(int32_t)arg_temp(b)->val);
+    } else if (sub->opc != INDEX_op_sub) {
+        return;
+    }
+    ta = arg_temp(a);
+    tb = arg_temp(b);
+    val = tb->kind == TEMP_CONST ? tb->val : tb->mem_offset;
+    if (ta->kind != TEMP_GLOBAL || ta->mem_offset > TCG_LOOP_CMP_MAX ||
+        ta->mem_offset < 0 || val < 0 || val > TCG_LOOP_CMP_MAX ||
+        (tb->kind != TEMP_CONST && tb->kind != TEMP_GLOBAL) || ta == tb) {
+        return;
+    }
+
+    /* The flags are those of gen_sub_CC(). */
+    op = loop_next_op(sub);
+    if (op->opc != INDEX_op_mov || op->args[0] != z || op->args[1] != n) {
+        return;
+    }
+    op = loop_next_op(op);
+    if (op->opc != INDEX_op_setcond || TCGOP_TYPE(op) != TCG_TYPE_I32 ||
+        op->args[0] != c || op->args[1] != a) {
+        return;
+    }
+    if (!(op->args[3] == TCG_COND_GEU && op->args[2] == b) &&
+        !(op->args[3] == TCG_COND_NE && op->args[2] == loop_const(s, 0) &&
+          b == loop_const(s, 1))) {
+        return;
+    }
+    op = loop_next_op(op);
+    if (!loop_op_is(op, INDEX_op_xor, n, a) || op->args[0] != v) {
+        return;
+    }
+    op = loop_next_op(op);
+    if (!loop_op_is(op, INDEX_op_xor, a, b) ||
+        arg_temp(op->args[0])->kind == TEMP_GLOBAL) {
+        return;
+    }
+    if (!loop_op_is(loop_next_op(op), INDEX_op_and, v, op->args[0]) ||
+        loop_next_op(op)->args[0] != v) {
+        return;
+    }
+    last = loop_next_op(op);
+    x = op->args[0];
+
+    /*
+     * After the compare, nothing but the one register that gets the
+     * difference may change.  Before it, the values compared may only
+     * change after the last access that can fault.
+     */
+    for (op = loop_next_op(last); op != back; op = loop_next_op(op)) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+
+        for (int i = 0; i < def->nb_iargs; i++) {
+            TCGArg in = op->args[def->nb_oargs + i];
+
+            only_nz &= in != c && in != v && in != x;
+        }
+        for (int i = 0; i < def->nb_oargs; i++) {
+            TCGArg o = op->args[i];
+
+            if (o == n || o == z || o == c || o == v || o == b) {
+                return;
+            }
+            if (o == a) {
+                if (wrote_a || op->opc != INDEX_op_mov ||
+                    TCGOP_TYPE(op) != TCG_TYPE_I32 ||
+                    (op->args[1] != n && op->args[1] != z)) {
+                    return;
+                }
+                wrote_a = true;
+            }
+        }
+    }
+    for (op = QTAILQ_PREV(sub, link); ; op = QTAILQ_PREV(op, link)) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+
+        if (op->opc != INDEX_op_insn_start) {
+            if (def->flags & (TCG_OPF_SIDE_EFFECTS | TCG_OPF_COND_BRANCH)) {
+                done = true;
+            }
+            for (int i = 0; i < def->nb_oargs; i++) {
+                TCGArg o = op->args[i];
+
+                if (o == n || o == z || o == c || o == v ||
+                    (done && (o == a || o == b))) {
+                    return;
+                }
+            }
+        }
+        if (op == head) {
+            break;
+        }
+    }
+
+    /* In the loop, the flags are temporaries. */
+    for (int i = 0; i < 4; i++) {
+        tmp[i] = tcg_temp_new_internal(TCG_TYPE_I32, TEMP_EBB);
+        written[flags[i]] = false;
+    }
+    if (wrote_a && only_nz) {
+        /* Use the register itself for N and Z. */
+        tmp[0] = tmp[1] = ta;
+        do {
+            op = loop_next_op(sub);
+            done = op == last;
+            tcg_op_remove(s, op);
+        } while (!done);
+    }
+    for (op = sub; op != back; op = next) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+
+        next = loop_next_op(op);
+
+        for (int i = 0; i < def->nb_oargs + def->nb_iargs; i++) {
+            for (int j = 0; j < 4; j++) {
+                if (op->args[i] == temp_arg(&s->temps[flags[j]])) {
+                    op->args[i] = temp_arg(tmp[j]);
+                    break;
+                }
+            }
+        }
+        if (op->opc == INDEX_op_mov && op->args[0] == op->args[1]) {
+            tcg_op_remove(s, op);
+        }
+    }
+    desc = TCG_LOOP_CMP_VALID | (wrote_a ? TCG_LOOP_CMP_WROTE_A : 0) |
+           (tb->kind == TEMP_CONST ? TCG_LOOP_CMP_CONST : 0) |
+           ta->mem_offset << 3 | (uint32_t)val << 17;
+    loop_op3(s, brcond, INDEX_op_st, loop_const(s, (int32_t)desc),
+             tcgv_ptr_arg(tcg_env), s->loop_cmp.offset);
+
+    /* When the loop ends, and at a request to exit. */
+    loop_out_cmp(s, QTAILQ_NEXT(exit, link), a, b, wrote_a);
+    s->loop_req = gen_new_label();
+    s->loop_req->present = true;
+    op = tcg_op_insert_after(s, QTAILQ_LAST(&s->ops), INDEX_op_set_label,
+                             0, 1);
+    op->args[0] = label_arg(s->loop_req);
+    op = tcg_op_insert_after(s, op, INDEX_op_br, 0, 1);
+    op->args[0] = label_arg(s->exitreq_label);
+    loop_out_cmp(s, op, a, b, wrote_a);
+}
+#endif
+
 /*
  * A TB that jumps to its own start normally stores the guest registers that
  * it has changed, jumps, and loads them again.  Keep them in host registers
@@ -4266,6 +4554,7 @@ static void loop_pass(TCGContext *s)
 
     s->nb_loop_regs = 0;
     s->loop_exit = NULL;
+    s->loop_req = s->exitreq_label;
     s->loop_top = NULL;
     if (!back) {
         return;
@@ -4326,6 +4615,8 @@ static void loop_pass(TCGContext *s)
             }
         }
     }
+
+    loop_cmp_pass(s, head, back, first, written);
 
     max = ctpop64(tcg_target_available_regs[TCG_TYPE_I64] &
                   ~s->reserved_regs) - TCG_TARGET_LOOP_SCRATCH_REGS;
@@ -8108,7 +8399,7 @@ static void tcg_reg_alloc_loop_back(TCGContext *s, const TCGOp *op)
             tcg_out_loop_save(s, s->loop_regs[i].ts, s->loop_regs[i].reg);
         }
     }
-    tcg_out_br(s, s->exitreq_label);
+    tcg_out_br(s, s->loop_req);
 
     /* The end of the loop. */
     if (s->loop_exit) {

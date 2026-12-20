@@ -28,8 +28,76 @@ asm(".pushsection .text\n.arm\n.balign 64\n.type spin,%function\n"
     "eor r0, r3, r4\n eor r0, r0, r5\n eor r0, r0, r6\n str r2, [r1]\n"
     "pop {r4-r8, pc}\n.popsection\n");
 
+/* Load words until @n are done or a load faults, with Z clear and V set. */
+extern char walk_load[], walk_load_cmp[];
+void walk(uint32_t n, uint32_t *p);
+void walk_cmp(uint32_t *end, uint32_t *p);
+asm(".pushsection .text\n.arm\n.balign 64\n.type walk,%function\n"
+    "walk: mov r2, #0x80000000\n cmp r2, #1\n"
+    "walk_load: ldr r3, [r1], #4\n subs r0, r0, #2\n bne walk_load\n"
+    "bx lr\n.type walk_cmp,%function\n"
+    "walk_cmp: mov r2, #0x80000000\n cmp r2, #1\n"
+    "1: add r2, r1, #4\n walk_load_cmp: ldr r3, [r1]\n"
+    "mov r1, r2\n cmp r1, r0\n bne 1b\n"
+    "bx lr\n.popsection\n");
+
 static volatile int in_loop, stop, errors;
 static uint32_t total;
+
+/* The flags of a - b, as in cpsr. */
+static uint32_t sub_flags(uint32_t a, uint32_t b)
+{
+    uint32_t d = a - b;
+
+    return (d & 0x80000000) | (d == 0) << 30 | (a >= b) << 29 |
+           ((a ^ b) & (a ^ d)) >> 31 << 28;
+}
+
+static uint32_t fault_n, *fault_page;
+
+static void on_segv(int sig, siginfo_t *si, void *uc_)
+{
+    mcontext_t *mc = &((ucontext_t *)uc_)->uc_mcontext;
+    uint32_t done = fault_page - (uint32_t *)mc->arm_r1, want;
+
+    /* r1 is at the bad page: that many loads were good. */
+    assert(si->si_addr == fault_page && !done);
+    if (mc->arm_pc == (uintptr_t)walk_load) {
+        want = fault_n ? sub_flags(mc->arm_r0 + 2, 2)
+                       : sub_flags(0x80000000, 1);
+    } else {
+        assert(mc->arm_pc == (uintptr_t)walk_load_cmp);
+        want = fault_n ? sub_flags(mc->arm_r1, mc->arm_r0)
+                       : sub_flags(0x80000000, 1);
+    }
+    if ((mc->arm_cpsr & 0xf0000000) != want) {
+        printf("fault after %u loads: flags %08lx, not %08x\n", fault_n,
+               mc->arm_cpsr, want);
+        errors++;
+    }
+    mc->arm_pc = mc->arm_lr;
+}
+
+static void test_faults(void)
+{
+    struct sigaction sa = { .sa_sigaction = on_segv, .sa_flags = SA_SIGINFO };
+    int size = getpagesize();
+    char *p = mmap(NULL, 2 * size, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    assert(p != MAP_FAILED);
+    assert(!mprotect(p + size, size, PROT_NONE));
+    fault_page = (uint32_t *)(p + size);
+    sigaction(SIGSEGV, &sa, NULL);
+    for (int i = 0; i < 3; i++) {
+        for (fault_n = 0; fault_n < 5; fault_n++) {
+            walk(0x80000000 + 2 * i, fault_page - fault_n);
+            walk(2 * fault_n + 2, fault_page - fault_n);
+            walk_cmp(fault_page + 1 + i, fault_page - fault_n);
+        }
+    }
+    signal(SIGSEGV, SIG_DFL);
+}
 
 static void on_alarm(int sig, siginfo_t *si, void *uc_)
 {
@@ -42,7 +110,9 @@ static void on_alarm(int sig, siginfo_t *si, void *uc_)
         in_loop++;
         if (uc->uc_mcontext.arm_r2 != (uint32_t)(done * 3) ||
             uc->uc_mcontext.arm_r3 != (uint32_t)(done * (done + 1) / 2 * 3) ||
-            (done && uc->uc_mcontext.arm_r7 != (uint32_t)(done * 3 + 1))) {
+            (done && uc->uc_mcontext.arm_r7 != (uint32_t)(done * 3 + 1)) ||
+            (done && (uc->uc_mcontext.arm_cpsr & 0xf0000000) !=
+                     sub_flags(uc->uc_mcontext.arm_r0 + 1, 1))) {
             errors++;
         }
         if (stop) {
@@ -74,6 +144,8 @@ int main(void)
     pthread_t th;
     uint32_t *p;
     void *ret;
+
+    test_faults();
 
     total = 30000000;
     want = spin(total, &want2);
