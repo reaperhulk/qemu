@@ -4116,9 +4116,14 @@ static void guest_slot_pass(TCGContext *s)
     TCGOp *op, *next;
 
     if (tcg_use_softmmu || s->addr_type != TCG_TYPE_I32 || s->guest_mo ||
-        s->loop_op || s->plugin_tb) {
+        s->loop_op) {
         return;
     }
+#ifdef CONFIG_PLUGIN
+    if (s->plugin_tb) {
+        return;
+    }
+#endif
 
     /* The number of writes to each temp so far. */
     gen = tcg_malloc(sizeof(*gen) * s->nb_temps);
