@@ -291,6 +291,8 @@ typedef struct TCGTemp {
     unsigned int mem_allocated:1;
     unsigned int temp_allocated:1;
     unsigned int temp_subindex:2;
+    /* For a global: only the sign bit of the value matters. */
+    unsigned int only_sign:1;
 
     int64_t val;
     struct TCGTemp *mem_base;

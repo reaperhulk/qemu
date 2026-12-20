@@ -854,6 +854,7 @@ static int tcg_out_pool_finalize(TCGContext *s)
 
 #define C_O2_I1(O1, O2, I1)             C_PFX3(c_o2_i1_, O1, O2, I1),
 #define C_O2_I2(O1, O2, I1, I2)         C_PFX4(c_o2_i2_, O1, O2, I1, I2),
+#define C_O3_I2(O1, O2, O3, I1, I2)     C_PFX5(c_o3_i2_, O1, O2, O3, I1, I2),
 #define C_O2_I3(O1, O2, I1, I2, I3)     C_PFX5(c_o2_i3_, O1, O2, I1, I2, I3),
 #define C_O2_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_o2_i4_, O1, O2, I1, I2, I3, I4),
 #define C_N1_O1_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_n1_o1_i4_, O1, O2, I1, I2, I3, I4),
@@ -879,6 +880,7 @@ static TCGConstraintSetIndex tcg_target_op_def(TCGOpcode, TCGType, unsigned);
 #undef C_N2_I1
 #undef C_O2_I1
 #undef C_O2_I2
+#undef C_O3_I2
 #undef C_O2_I3
 #undef C_O2_I4
 #undef C_N1_O1_I4
@@ -906,6 +908,7 @@ typedef struct TCGConstraintSet {
 
 #define C_O2_I1(O1, O2, I1)             { 2, 1, { #O1, #O2, #I1 } },
 #define C_O2_I2(O1, O2, I1, I2)         { 2, 2, { #O1, #O2, #I1, #I2 } },
+#define C_O3_I2(O1, O2, O3, I1, I2)     { 3, 2, { #O1, #O2, #O3, #I1, #I2 } },
 #define C_O2_I3(O1, O2, I1, I2, I3)     { 2, 3, { #O1, #O2, #I1, #I2, #I3 } },
 #define C_O2_I4(O1, O2, I1, I2, I3, I4) { 2, 4, { #O1, #O2, #I1, #I2, #I3, #I4 } },
 #define C_N1_O1_I4(O1, O2, I1, I2, I3, I4) { 2, 4, { "&" #O1, #O2, #I1, #I2, #I3, #I4 } },
@@ -927,6 +930,7 @@ static const TCGConstraintSet constraint_sets[] = {
 #undef C_N2_I1
 #undef C_O2_I1
 #undef C_O2_I2
+#undef C_O3_I2
 #undef C_O2_I3
 #undef C_O2_I4
 #undef C_N1_O1_I4
@@ -949,6 +953,7 @@ static const TCGConstraintSet constraint_sets[] = {
 
 #define C_O2_I1(O1, O2, I1)             C_PFX3(c_o2_i1_, O1, O2, I1)
 #define C_O2_I2(O1, O2, I1, I2)         C_PFX4(c_o2_i2_, O1, O2, I1, I2)
+#define C_O3_I2(O1, O2, O3, I1, I2)     C_PFX5(c_o3_i2_, O1, O2, O3, I1, I2)
 #define C_O2_I3(O1, O2, I1, I2, I3)     C_PFX5(c_o2_i3_, O1, O2, I1, I2, I3)
 #define C_O2_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_o2_i4_, O1, O2, I1, I2, I3, I4)
 #define C_N1_O1_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_n1_o1_i4_, O1, O2, I1, I2, I3, I4)
@@ -1097,6 +1102,13 @@ typedef struct TCGOutOpMadd {
                 TCGReg c);
 } TCGOutOpMadd;
 
+/* d = a - b, c = a >= b (unsigned), sign of v (if has_v) = signed overflow */
+typedef struct TCGOutOpSubFlags {
+    TCGOutOp base;
+    void (*out)(TCGContext *s, TCGType type, TCGReg d, TCGReg c, TCGReg v,
+                bool has_v, TCGReg a, tcg_target_long b, bool const_b);
+} TCGOutOpSubFlags;
+
 typedef struct TCGOutOpUnary {
     TCGOutOp base;
     void (*out_rr)(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1);
@@ -1199,6 +1211,10 @@ static const TCGOutOp * const all_outop[NB_OPS] = {
 #endif
 #ifdef TCG_TARGET_HAS_madd
     OUTOP(INDEX_op_madd, TCGOutOpMadd, outop_madd),
+#endif
+#ifdef TCG_TARGET_HAS_sub_flags
+    OUTOP(INDEX_op_sub_c, TCGOutOpSubFlags, outop_sub_c),
+    OUTOP(INDEX_op_sub_cv, TCGOutOpSubFlags, outop_sub_cv),
 #endif
     OUTOP(INDEX_op_add, TCGOutOpBinary, outop_add),
     /* addc1o is implemented with set_carry + addcio */
@@ -2436,6 +2452,13 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
         return TCG_TARGET_HAS_qemu_xadd;
     case INDEX_op_madd:
 #ifdef TCG_TARGET_HAS_madd
+        return true;
+#else
+        return false;
+#endif
+    case INDEX_op_sub_c:
+    case INDEX_op_sub_cv:
+#ifdef TCG_TARGET_HAS_sub_flags
         return true;
 #else
         return false;
@@ -6500,6 +6523,128 @@ static bool carry_at_fault_pass(TCGContext *s)
 }
 #endif
 
+/* Is @op "args[0] = a OPC b" for I32, in either order? */
+static bool op_is_i32_commutative(const TCGOp *op, TCGOpcode opc,
+                                  TCGArg a, TCGArg b)
+{
+    return op && op->opc == opc && TCGOP_TYPE(op) == TCG_TYPE_I32 &&
+           ((op->args[1] == a && op->args[2] == b) ||
+            (op->args[1] == b && op->args[2] == a));
+}
+
+/* The liveness of the only output of @op. */
+static TCGLifeData op_output_life(const TCGOp *op)
+{
+    return op->life & (DEAD_ARG | SYNC_ARG);
+}
+
+/* DEAD_ARG << n if one of the two inputs of @op is the last use of @arg. */
+static TCGLifeData op_input_life(const TCGOp *op, TCGArg arg, int n)
+{
+    for (int i = 1; i <= 2; i++) {
+        if (op->args[i] == arg && (op->life & (DEAD_ARG << i))) {
+            return DEAD_ARG << n;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Guests with flags like Arm's compute them for a subtraction in pieces:
+ *     d = a - b;  (z = d;)  c = a >= b;  v = d ^ a;  t = a ^ b;  v = v & t
+ * Hosts that set such flags need fewer insns.  Run this after
+ * liveness_pass_1, which has removed the flags that nothing reads.
+ * Return true if it must run again.
+ */
+static bool sub_flags_pass(TCGContext *s)
+{
+    bool changes = false;
+#ifdef TCG_TARGET_HAS_sub_flags
+    TCGOp *c, *next;
+
+    QTAILQ_FOREACH_SAFE(c, &s->ops, link, next) {
+        TCGOp *d, *v1, *t, *v, *n;
+        TCGLifeData life;
+        TCGArg a, b;
+        int nb_o;
+
+        if (c->opc != INDEX_op_setcond || TCGOP_TYPE(c) != TCG_TYPE_I32 ||
+            c->args[3] != TCG_COND_GEU) {
+            continue;
+        }
+        a = c->args[1];
+        b = c->args[2];
+        d = QTAILQ_PREV(c, link);
+        if (d && d->opc == INDEX_op_mov) {
+            TCGOp *mov = d;
+
+            d = QTAILQ_PREV(d, link);
+            if (!d || mov->args[1] != d->args[0] ||
+                mov->args[0] == a || mov->args[0] == b) {
+                continue;
+            }
+        }
+        if (!d || TCGOP_TYPE(d) != TCG_TYPE_I32 || d->args[1] != a ||
+            d->args[0] == a || d->args[0] == b ||
+            arg_temp(a)->kind == TEMP_CONST) {
+            continue;
+        }
+        if (d->opc == INDEX_op_add) {
+            if (arg_temp(b)->kind != TEMP_CONST ||
+                arg_temp(d->args[2])->kind != TEMP_CONST ||
+                (uint32_t)(arg_temp(b)->val + arg_temp(d->args[2])->val)) {
+                continue;
+            }
+        } else if (d->opc != INDEX_op_sub || d->args[2] != b) {
+            continue;
+        }
+
+        /* An overflow flag may follow. */
+        v1 = QTAILQ_NEXT(c, link);
+        t = v1 ? QTAILQ_NEXT(v1, link) : NULL;
+        v = t ? QTAILQ_NEXT(t, link) : NULL;
+        if (c->args[0] != a && c->args[0] != b && c->args[0] != d->args[0] &&
+            op_is_i32_commutative(v1, INDEX_op_xor, d->args[0], a) &&
+            v1->args[0] != a && v1->args[0] != b &&
+            op_is_i32_commutative(t, INDEX_op_xor, a, b) &&
+            op_is_i32_commutative(v, INDEX_op_and, v1->args[0], t->args[0]) &&
+            v->args[0] == v1->args[0] && v->args[0] != c->args[0] &&
+            v->args[0] != d->args[0] && arg_temp(v->args[0])->only_sign &&
+            (t->args[0] == v->args[1]
+             ? v->life & (DEAD_ARG << 1) : v->life & (DEAD_ARG << 2))) {
+            n = tcg_op_insert_before(s, d, INDEX_op_sub_cv, TCG_TYPE_I32, 5);
+            nb_o = 3;
+            n->args[2] = v->args[0];
+            life = op_output_life(v) << 2;
+            life |= op_input_life(v1, a, 3) | op_input_life(t, a, 3);
+            life |= op_input_life(v1, b, 4) | op_input_life(t, b, 4);
+            /* The last use of d goes away. */
+            changes |= op_input_life(v1, d->args[0], 0) != 0;
+            next = QTAILQ_NEXT(v, link);
+            tcg_op_remove(s, v1);
+            tcg_op_remove(s, t);
+            tcg_op_remove(s, v);
+        } else {
+            n = tcg_op_insert_before(s, d, INDEX_op_sub_c, TCG_TYPE_I32, 4);
+            nb_o = 2;
+            life = 0;
+        }
+        n->args[0] = d->args[0];
+        n->args[1] = c->args[0];
+        n->args[nb_o] = a;
+        n->args[nb_o + 1] = b;
+        /* Usually this is all that changes, and liveness need not run again. */
+        n->life = life | op_output_life(d) | op_output_life(c) << 1 |
+                  op_input_life(c, a, nb_o) | op_input_life(c, b, nb_o + 1);
+        n->output_pref[0] = d->output_pref[0];
+        n->output_pref[1] = c->output_pref[0];
+        tcg_op_remove(s, d);
+        tcg_op_remove(s, c);
+    }
+#endif
+    return changes;
+}
+
 /* Liveness analysis: Convert indirect regs to direct temporaries.  */
 static bool __attribute__((noinline))
 liveness_pass_2(TCGContext *s)
@@ -8611,6 +8756,17 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
         break;
 #endif
 
+#ifdef TCG_TARGET_HAS_sub_flags
+    case INDEX_op_sub_c:
+        outop_sub_c.out(s, type, new_args[0], new_args[1], 0, false,
+                        new_args[2], new_args[3], const_args[3]);
+        break;
+    case INDEX_op_sub_cv:
+        outop_sub_cv.out(s, type, new_args[0], new_args[1], new_args[2], true,
+                         new_args[3], new_args[4], const_args[4]);
+        break;
+#endif
+
 #ifdef TCG_TARGET_HAS_qemu_cmpxchg_op
     case INDEX_op_qemu_cmpxchg:
         s->qemu_ldst_ofs = 0;
@@ -9559,6 +9715,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     ca_changes |= reuse_carry_pass(s);
     ca_changes |= add_carry_pass(s);
     ca_changes |= carry_at_fault_pass(s);
+    ca_changes |= sub_flags_pass(s);
     if (ca_changes) {
         liveness_pass_1(s);
     }

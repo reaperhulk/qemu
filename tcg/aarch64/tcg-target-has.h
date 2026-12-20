@@ -23,6 +23,7 @@
 #define TCG_TARGET_HAS_fold_inputs
 #define TCG_TARGET_HAS_alu_sh
 #define TCG_TARGET_HAS_madd
+#define TCG_TARGET_HAS_sub_flags
 
 /* With CASAL and LDADDAL; see gen_inline_cmpxchg. */
 #define TCG_TARGET_HAS_qemu_cmpxchg_op

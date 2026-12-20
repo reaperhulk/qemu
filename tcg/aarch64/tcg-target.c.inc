@@ -2736,6 +2736,36 @@ static const TCGOutOpSubtract outop_sub = {
     .out_rrr = tgen_sub,
 };
 
+static void tgen_sub_flags(TCGContext *s, TCGType type, TCGReg d, TCGReg c,
+                           TCGReg v, bool has_v, TCGReg a,
+                           tcg_target_long b, bool const_b)
+{
+    if (!const_b) {
+        tcg_out_insn(s, addsub_shift, SUBS, type, d, a, b);
+    } else if (b >= 0) {
+        tcg_out_insn(s, addsub_imm, SUBSI, type, d, a, b);
+    } else {
+        tcg_out_insn(s, addsub_imm, ADDSI, type, d, a, -b);
+    }
+    /* CSET and CSETM have the inverted condition. */
+    tcg_out_insn(s, csel, CSINC, TCG_TYPE_I32, c, TCG_REG_XZR, TCG_REG_XZR,
+                 TCG_COND_LTU);
+    if (has_v) {
+        tcg_out32(s, Icsel_CSINV | type << 31 | TCG_REG_XZR << 16 |
+                     7 /* vc */ << 12 | TCG_REG_XZR << 5 | v);
+    }
+}
+
+static const TCGOutOpSubFlags outop_sub_c = {
+    .base.static_constraint = C_O2_I2(r, r, r, rC),
+    .out = tgen_sub_flags,
+};
+
+static const TCGOutOpSubFlags outop_sub_cv = {
+    .base.static_constraint = C_O3_I2(r, r, r, r, rC),
+    .out = tgen_sub_flags,
+};
+
 static void tgen_subbo_rrr(TCGContext *s, TCGType type,
                            TCGReg a0, TCGReg a1, TCGReg a2)
 {

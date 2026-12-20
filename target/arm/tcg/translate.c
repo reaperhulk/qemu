@@ -71,6 +71,7 @@ void arm_translate_init(void)
     cpu_CF = tcg_global_mem_new_i32(tcg_env, offsetof(CPUARMState, CF), "CF");
     cpu_NF = tcg_global_mem_new_i32(tcg_env, offsetof(CPUARMState, NF), "NF");
     cpu_VF = tcg_global_mem_new_i32(tcg_env, offsetof(CPUARMState, VF), "VF");
+    tcgv_i32_temp(cpu_VF)->only_sign = true;
     cpu_ZF = tcg_global_mem_new_i32(tcg_env, offsetof(CPUARMState, ZF), "ZF");
 
     cpu_exclusive_addr = tcg_global_mem_new_i64(tcg_env,
