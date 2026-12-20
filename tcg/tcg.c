@@ -8508,11 +8508,24 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
             }
 #endif
 
-            if (tcg_target_const_match(ts->val, arg_ct->ct, ts->type,
+            int64_t val = ts->val;
+            TCGType val_type = ts->type;
+
+#ifdef TCG_TARGET_I32_ZERO_EXTENDED
+            /*
+             * fold_inputs_pass lets 64-bit operations use a 32-bit temp for
+             * its zero-extension, but the value is sign-extended here.
+             */
+            if (val_type == TCG_TYPE_I32 && TCGOP_TYPE(op) == TCG_TYPE_I64) {
+                val_type = TCG_TYPE_I64;
+                val = (uint32_t)val;
+            }
+#endif
+            if (tcg_target_const_match(val, arg_ct->ct, val_type,
                                        op_cond, TCGOP_VECE(op))) {
                 /* constant is OK for instruction */
                 const_args[i] = 1;
-                new_args[i] = ts->val;
+                new_args[i] = val;
                 continue;
             }
         }

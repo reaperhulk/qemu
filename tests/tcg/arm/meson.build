@@ -39,6 +39,7 @@ tests += {
   'test-arm-opt-ror.c': {'cflags': ['-marm']},
   'fault-regs.c': {'cflags': ['-marm', '-march=armv7-a', '-mfpu=neon', '-pthread']},
   'exclusive-loop.c': {'cflags': ['-marm', '-march=armv7-a', '-mfpu=neon', '-pthread']},
+  'mul-const.c': {'cflags': ['-marm', '-march=armv7-a', '-mfpu=neon']},
   'mul-rows.c': {'cflags': ['-marm', '-march=armv7-a', '-mfpu=neon']},
   'self-loop.c': {'cflags': ['-marm', '-march=armv7-a', '-mfpu=neon', '-pthread']},
 }
