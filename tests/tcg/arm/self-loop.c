@@ -1,0 +1,112 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * Loops of a single translation block, which QEMU may run without storing
+ * the guest registers: a signal during the loop must see them, also when it
+ * changes them, and another thread must be able to change the code.
+ */
+#include <assert.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/time.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+extern char loop_start[], loop_end[];
+uint32_t spin(uint32_t n, uint32_t *sum);
+asm(".pushsection .text\n.arm\n.balign 64\n.type spin,%function\n"
+    "spin: push {r4-r8, lr}\n mov r2, #0\n mov r3, #0\n mov r4, #7\n"
+    "mov r5, #0\n mov r6, #0\n"
+    "loop_start:\n"
+    "add r2, r2, #3\n add r3, r3, r2\n eor r4, r4, r3, ror #5\n"
+    "umaal r5, r6, r3, r4\n add r7, r2, #1\n"
+    "subs r0, r0, #1\n bne loop_start\n"
+    "loop_end:\n"
+    "eor r0, r3, r4\n eor r0, r0, r5\n eor r0, r0, r6\n str r2, [r1]\n"
+    "pop {r4-r8, pc}\n.popsection\n");
+
+static volatile int in_loop, stop, errors;
+static uint32_t total;
+
+static void on_alarm(int sig, siginfo_t *si, void *uc_)
+{
+    ucontext_t *uc = uc_;
+    uint32_t pc = uc->uc_mcontext.arm_pc;
+
+    if (pc == (uintptr_t)loop_start) {
+        uint64_t done = total - uc->uc_mcontext.arm_r0;
+
+        in_loop++;
+        if (uc->uc_mcontext.arm_r2 != (uint32_t)(done * 3) ||
+            uc->uc_mcontext.arm_r3 != (uint32_t)(done * (done + 1) / 2 * 3) ||
+            (done && uc->uc_mcontext.arm_r7 != (uint32_t)(done * 3 + 1))) {
+            errors++;
+        }
+        if (stop) {
+            /* Leave the loop after one more iteration. */
+            uc->uc_mcontext.arm_r0 = 1;
+        }
+    }
+}
+
+static void *run_code(void *p)
+{
+    return (void *)(uintptr_t)((uint32_t (*)(void))p)();
+}
+
+int main(void)
+{
+    static const uint32_t code[] = {
+        0xe3a00000, /* mov r0, #0 */
+        0xe2811001, /* 1: add r1, r1, #1 */
+        0xe3500000, /* cmp r0, #0 */
+        0x0afffffc, /* beq 1b */
+        0xe12fff1e, /* bx lr */
+    };
+    struct sigaction sa = {
+        .sa_sigaction = on_alarm, .sa_flags = SA_SIGINFO | SA_RESTART
+    };
+    struct itimerval it = { { 0, 1000 }, { 0, 1000 } };
+    uint32_t r2, want, want2;
+    pthread_t th;
+    uint32_t *p;
+    void *ret;
+
+    total = 30000000;
+    want = spin(total, &want2);
+    sigaction(SIGALRM, &sa, NULL);
+    setitimer(ITIMER_REAL, &it, NULL);
+    for (int i = 0; i < 200 && in_loop < 20; i++) {
+        if (spin(total, &r2) != want || r2 != want2) {
+            printf("wrong result\n");
+            errors++;
+        }
+    }
+    assert(in_loop);
+    stop = 1;
+    total = 0; /* 2^32 iterations, unless the handler can change r0 */
+    spin(total, &r2);
+    memset(&it, 0, sizeof(it));
+    setitimer(ITIMER_REAL, &it, NULL);
+
+    p = mmap(NULL, getpagesize(), PROT_READ | PROT_WRITE | PROT_EXEC,
+             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(p != MAP_FAILED);
+    for (int i = 0; i < 20; i++) {
+        memcpy(p, code, sizeof(code));
+        __builtin___clear_cache((char *)p, (char *)(p + 8));
+        assert(!pthread_create(&th, NULL, run_code, p));
+        usleep(i * 1000);
+        p[2] = 0xe3b0002a; /* movs r0, #42 */
+        __builtin___clear_cache((char *)p, (char *)(p + 8));
+        pthread_join(th, &ret);
+        assert(ret == (void *)42);
+    }
+    if (errors) {
+        printf("%d errors\n", errors);
+    }
+    return errors != 0;
+}

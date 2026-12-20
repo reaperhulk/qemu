@@ -1371,6 +1371,14 @@ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
 {
     if (translator_use_goto_tb(&s->base, s->pc_curr + diff)) {
         /*
+         * The state that can change within a TB, without ending it, is only
+         * the IT state.  It is clear at the target of a branch.
+         */
+        if ((uint32_t)(s->pc_curr + diff) == s->base.pc_first &&
+            !s->base.plugin_enabled && !s->loop_unsafe) {
+            tcg_gen_loop_back();
+        }
+        /*
          * For pcrel, the pc must always be up-to-date on entry to
          * the linked TB, so that it can use simple additions for all
          * further adjustments.  For !pcrel, the linked TB is compiled
@@ -6486,6 +6494,7 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
      */
     dc->eci = dc->condexec_mask = dc->condexec_cond = 0;
     dc->eci_handled = false;
+    dc->loop_unsafe = condexec || arm_feature(env, ARM_FEATURE_M);
     if (condexec & 0xf) {
         dc->condexec_mask = (condexec & 0xf) << 1;
         dc->condexec_cond = condexec >> 4;

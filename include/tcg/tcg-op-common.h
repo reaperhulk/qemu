@@ -90,6 +90,15 @@ void tcg_gen_exit_tb(const TranslationBlock *tb, unsigned idx);
 void tcg_gen_goto_tb(unsigned idx);
 
 /**
+ * tcg_gen_loop_back() - output a jump to the start of the current TB
+ *
+ * The state that selects a TB must be the same as at its start.  This is a
+ * hint: emit it directly before the goto_tb for the same jump, which is used
+ * if TCG cannot keep the loop within the TB.
+ */
+void tcg_gen_loop_back(void);
+
+/**
  * tcg_gen_lookup_and_goto_ptr() - look up the current TB, jump to it if valid
  * @addr: Guest address of the target TB
  *

@@ -64,6 +64,8 @@ typedef struct DisasContext {
      * that is the same as @thumb.
      */
     TCGv_i32 jmp_thumb;
+    /* A jump to the start of this TB may need another translation. */
+    bool loop_unsafe;
     /* Nonzero if this instruction has been conditionally skipped.  */
     int condjmp;
     /* The label that will be jumped to when the instruction is skipped.  */

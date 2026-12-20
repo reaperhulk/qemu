@@ -96,6 +96,9 @@ struct TranslationBlock {
     uint16_t size;
     uint16_t icount;
 
+    /* Jumps to itself, which unlinking does not undo; see loop_pass(). */
+    bool loops;
+
     struct tb_tc tc;
 
     /*

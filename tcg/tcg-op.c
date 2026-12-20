@@ -1838,6 +1838,19 @@ void tcg_gen_goto_tb(unsigned idx)
     tcg_gen_op1i(INDEX_op_goto_tb, 0, idx);
 }
 
+void tcg_gen_loop_back(void)
+{
+#ifdef TCG_TARGET_HAS_loop_tb
+    const uint32_t no_loop = CF_USE_ICOUNT | CF_NOIRQ | CF_PCREL |
+                             CF_SINGLE_STEP | CF_NO_GOTO_TB | CF_COUNT_MASK;
+
+    if (!tcg_use_softmmu && tcg_lazy_globals && tcg_ctx->exitreq_label &&
+        !tcg_ctx->loop_op && !(tcg_ctx->gen_tb->cflags & no_loop)) {
+        tcg_ctx->loop_op = tcg_emit_op(INDEX_op_loop_back, 0);
+    }
+#endif
+}
+
 void tcg_gen_goto_ptr(TCGv_ptr ptr)
 {
     tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));

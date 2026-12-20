@@ -954,6 +954,15 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
         /* suppress any remaining jumps to this TB */
         tb_jmp_unlink(tb);
 
+        /* A thread that loops within this TB does not see that it is gone. */
+        if (tb->loops) {
+            CPUState *cpu;
+
+            CPU_FOREACH(cpu) {
+                cpu_exit(cpu);
+            }
+        }
+
         qatomic_set(&tb_ctx.tb_phys_invalidate_count,
                     tb_ctx.tb_phys_invalidate_count + 1);
     }

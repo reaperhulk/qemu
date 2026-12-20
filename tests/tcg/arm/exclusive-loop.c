@@ -109,7 +109,7 @@ static void fault(int t, uintptr_t addr, int sig)
         tests[t].fn(&r);
     }
     if (info.si_signo != sig || (uintptr_t)info.si_addr != addr) {
-        printf("%s: signal %d at %p, not %d at %#lx\n", tests[t].name,
+        printf("%s: signal %d at %p, not %d at 0x%lx\n", tests[t].name,
                info.si_signo, info.si_addr, sig, (unsigned long)addr);
         errors++;
     }
@@ -173,7 +173,7 @@ int main(void)
     }
     if (count[0] != 400000 * 0xff000000ull ||
         count[1] != 400000 * 0x30000001ull) {
-        printf("counts are %#llx and %#llx\n", count[0], count[1]);
+        printf("counts are 0x%llx and 0x%llx\n", count[0], count[1]);
         errors++;
     }
     return errors != 0;

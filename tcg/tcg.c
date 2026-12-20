@@ -2005,6 +2005,9 @@ void tcg_func_start(TCGContext *s)
 #ifdef CONFIG_DEBUG_TCG
     s->goto_tb_issue_mask = 0;
 #endif
+#ifdef TCG_TARGET_HAS_loop_tb
+    s->loop_op = NULL;
+#endif
 
     QTAILQ_INIT(&s->ops);
     QTAILQ_INIT(&s->free_ops);
@@ -3781,6 +3784,18 @@ static inline void la_reset_pref(TCGTemp *ts)
         = (ts->state == TS_DEAD ? 0 : tcg_target_available_regs[ts->type]);
 }
 
+static bool op_is_loop_exit(const TCGOp *op)
+{
+#ifdef TCG_TARGET_HAS_loop_tb
+    const TCGOp *next = QTAILQ_NEXT(op, link);
+
+    return op->opc == INDEX_op_brcond &&
+           next && next->opc == INDEX_op_loop_back;
+#else
+    return false;
+#endif
+}
+
 /* liveness analysis: end of function: all temps are dead, and globals
    should be in memory. */
 static void la_func_end(TCGContext *s, int ng, int nt)
@@ -3885,6 +3900,32 @@ static void la_bb_sync(TCGContext *s, int ng, int nt)
     }
 }
 
+/* liveness analysis: the jump back to the start of the TB. */
+static void la_loop_back(TCGContext *s)
+{
+#ifdef TCG_TARGET_HAS_loop_tb
+    for (int i = 0; i < s->nb_loop_regs; i++) {
+        TCGTemp *ts = s->loop_regs[i].ts;
+
+        ts->state = s->loop_regs[i].dirty ? 0 : TS_MEM;
+        la_reset_pref(ts);
+    }
+#endif
+}
+
+/* liveness analysis: the conditional branch that ends such a loop. */
+static void la_loop_exit(TCGContext *s, int ng, int nt)
+{
+    la_bb_sync(s, ng, nt);
+#ifdef TCG_TARGET_HAS_loop_tb
+    for (int i = 0; i < s->nb_loop_regs; i++) {
+        if (s->loop_regs[i].dirty) {
+            s->loop_regs[i].ts->state &= ~TS_MEM;
+        }
+    }
+#endif
+}
+
 /* liveness analysis: sync globals back to memory and kill.  */
 static void la_global_kill(TCGContext *s, int ng)
 {
@@ -3960,6 +4001,131 @@ static bool op_lazy_globals(TCGContext *s, const TCGOp *op,
     }
 #endif
     return false;
+}
+
+/*
+ * A TB that jumps to its own start normally stores the guest registers that
+ * it has changed, jumps, and loads them again.  Keep them in host registers
+ * instead: INDEX_op_loop_head loads them, and INDEX_op_loop_back moves them
+ * to the same registers and jumps to the code after the loads.
+ *
+ * A guest load or store that faults finds them with tcg_lazy_globals.  They
+ * are saved when the loop ends by the conditional branch directly before
+ * loop_back, or by a request to exit, on separate paths.
+ *
+ * An op that needs the globals in env gets them from the last op that wrote
+ * them.  If that may be in the previous iteration, then store the global in
+ * each iteration as before, but still do not load it.
+ */
+static void loop_pass(TCGContext *s)
+{
+    s->gen_tb->loops = false;
+#ifdef TCG_TARGET_HAS_loop_tb
+    enum { SCRATCH_REGS = 7 };
+    TCGOp *back = s->loop_op, *op, *next, *head;
+    bool *first, *written, *stale, needs_env = false;
+    int nb = 0, max;
+
+    if (!back) {
+        return;
+    }
+    s->nb_loop_regs = 0;
+    s->loop_exit = NULL;
+
+    head = QTAILQ_FIRST(&s->ops);
+    while (head && head->opc != INDEX_op_insn_start) {
+        head = QTAILQ_NEXT(head, link);
+    }
+    if (!head || s->nb_indirects) {
+        goto fail;
+    }
+
+    first = tcg_malloc(3 * s->nb_globals * sizeof(bool));
+    memset(first, 0, 3 * s->nb_globals * sizeof(bool));
+    written = first + s->nb_globals;
+    stale = written + s->nb_globals;
+
+    for (op = head; op != back; op = QTAILQ_NEXT(op, link)) {
+        const TCGOpDef *def;
+        int i;
+
+        if (!op) {
+            goto fail; /* loop_back was unreachable, and is gone */
+        }
+        def = &tcg_op_defs[op->opc];
+        if (op->opc == INDEX_op_insn_start) {
+            continue;
+        }
+        if (op->opc == INDEX_op_discard) {
+            goto fail;
+        }
+        if (op->opc == INDEX_op_call ||
+            ((def->flags & (TCG_OPF_BB_END | TCG_OPF_BB_EXIT)) &&
+             !(def->flags & TCG_OPF_COND_BRANCH)) ||
+            op_call_clobber(s, op, def)) {
+            goto fail;
+        }
+        for (i = def->nb_oargs; i < def->nb_oargs + def->nb_iargs; i++) {
+            size_t idx = temp_idx(arg_temp(op->args[i]));
+
+            if (idx < s->nb_globals && !written[idx]) {
+                first[idx] = true;
+            }
+        }
+        if ((def->flags & (TCG_OPF_SIDE_EFFECTS | TCG_OPF_COND_BRANCH)) &&
+            !op_lazy_globals(s, op, def) &&
+            !((def->flags & TCG_OPF_COND_BRANCH) &&
+              QTAILQ_NEXT(op, link) == back)) {
+            needs_env = true;
+        }
+        for (i = 0; i < def->nb_oargs; i++) {
+            size_t idx = temp_idx(arg_temp(op->args[i]));
+
+            if (idx < s->nb_globals && !written[idx]) {
+                written[idx] = true;
+                stale[idx] = needs_env;
+            }
+        }
+    }
+
+    max = ctpop64(tcg_target_available_regs[TCG_TYPE_I64] &
+                  ~s->reserved_regs) - SCRATCH_REGS;
+    for (int pass = 0; pass < 3; pass++) {
+        for (int i = 0; i < s->nb_globals && nb < max; i++) {
+            TCGTemp *ts = &s->temps[i];
+            /* What would be loaded and stored, then loaded, then stored. */
+            int want = first[i] ? (written[i] ? 0 : 1) : (written[i] ? 2 : 3);
+
+            if (want == pass && ts->kind == TEMP_GLOBAL &&
+                ts->type <= TCG_TYPE_I64 && !(want == 2 && stale[i])) {
+                s->loop_regs[nb].ts = ts;
+                s->loop_regs[nb].dirty = written[i] && !stale[i];
+                nb++;
+            }
+        }
+    }
+    s->nb_loop_regs = nb;
+    s->gen_tb->loops = true;
+
+    tcg_op_insert_before(s, head, INDEX_op_loop_head, 0, 0);
+    /* Remove the goto_tb. */
+    for (op = QTAILQ_NEXT(back, link);
+         op && op->opc != INDEX_op_set_label; op = next) {
+        next = QTAILQ_NEXT(op, link);
+        if (op->opc != INDEX_op_insn_start) {
+            tcg_op_remove(s, op);
+        }
+    }
+    return;
+
+ fail:
+    QTAILQ_FOREACH_SAFE(op, &s->ops, link, next) {
+        if (op->opc == INDEX_op_loop_back) {
+            tcg_op_remove(s, op);
+        }
+    }
+    s->loop_op = NULL;
+#endif
 }
 
 /* The number of leading arguments of @op that are temps. */
@@ -5478,10 +5644,17 @@ liveness_pass_1(TCGContext *s)
                 la_func_end(s, nb_globals, nb_temps);
             } else if (def->flags & TCG_OPF_COND_BRANCH) {
                 assert_carry_dead(s);
-                la_bb_sync(s, nb_globals, nb_temps);
+                if (op_is_loop_exit(op)) {
+                    la_loop_exit(s, nb_globals, nb_temps);
+                } else {
+                    la_bb_sync(s, nb_globals, nb_temps);
+                }
             } else if (def->flags & TCG_OPF_BB_END) {
                 assert_carry_dead(s);
                 la_bb_end(s, nb_globals, nb_temps);
+                if (opc == INDEX_op_loop_back) {
+                    la_loop_back(s);
+                }
             } else if (def->flags & TCG_OPF_SIDE_EFFECTS) {
                 assert_carry_dead_or_reused(s);
                 if (op_lazy_globals(s, op, def)) {
@@ -7274,10 +7447,13 @@ static void tcg_reg_alloc_bb_end(TCGContext *s, TCGRegSet allocated_regs)
  * explicitly live-across-conditional-branch; all globals and local
  * temps are synced to their location.
  */
-static void tcg_reg_alloc_cbranch(TCGContext *s, TCGRegSet allocated_regs)
+static void tcg_reg_alloc_cbranch(TCGContext *s, const TCGOp *op,
+                                  TCGRegSet allocated_regs)
 {
     assert_carry_dead(s);
-    sync_globals(s, allocated_regs);
+    if (!op_is_loop_exit(op)) {
+        sync_globals(s, allocated_regs);
+    }
 
     for (int i = s->nb_globals; i < s->nb_temps; i++) {
         TCGTemp *ts = &s->temps[i];
@@ -7297,6 +7473,150 @@ static void tcg_reg_alloc_cbranch(TCGContext *s, TCGRegSet allocated_regs)
         }
     }
 }
+
+#ifdef TCG_TARGET_HAS_loop_tb
+static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op);
+
+static void tcg_reg_alloc_loop_head(TCGContext *s)
+{
+    tcg_reg_alloc_bb_end(s, s->reserved_regs);
+    for (int i = 0; i < s->nb_loop_regs; i++) {
+        TCGTemp *ts = s->loop_regs[i].ts;
+
+        temp_load(s, ts, tcg_target_available_regs[ts->type],
+                  s->reserved_regs, 0);
+        s->loop_regs[i].reg = ts->reg;
+        if (s->loop_regs[i].dirty) {
+            ts->mem_coherent = 0;
+        }
+    }
+    for (int i = 0; i < s->nb_loop_regs; i++) {
+        /* None was spilled for another. */
+        tcg_debug_assert(s->loop_regs[i].ts->val_type == TEMP_VAL_REG);
+    }
+    s->loop_top = s->code_ptr;
+}
+
+/* Before the branch that ends the loop. */
+static void tcg_reg_alloc_loop_exit(TCGContext *s, TCGOp *op)
+{
+    for (int i = 0; i < s->nb_loop_regs; i++) {
+        TCGTemp *ts = s->loop_regs[i].ts;
+
+        if (ts->val_type == TEMP_VAL_CONST) {
+            temp_load(s, ts, tcg_target_available_regs[ts->type],
+                      s->reserved_regs, 0);
+        }
+    }
+    s->loop_exit = arg_label(op->args[3]);
+    op->args[3] = label_arg(gen_new_label());
+    tcg_reg_alloc_op(s, op);
+
+    for (int i = 0; i < s->nb_loop_regs; i++) {
+        TCGTemp *ts = s->loop_regs[i].ts;
+
+        s->loop_regs[i].save = ts->val_type == TEMP_VAL_REG &&
+                               !ts->mem_coherent;
+        s->loop_regs[i].save_reg = ts->reg;
+    }
+}
+
+static void tcg_out_loop_save(TCGContext *s, const TCGTemp *ts, TCGReg reg)
+{
+    tcg_out_st(s, ts->type, reg, ts->mem_base->reg, ts->mem_offset);
+}
+
+static void tcg_reg_alloc_loop_back(TCGContext *s, const TCGOp *op)
+{
+    const TCGOp *next = QTAILQ_NEXT(op, link);
+    bool again, moved;
+
+    assert_carry_dead(s);
+
+    /* Move all values to where they were at the start of the loop. */
+    do {
+        TCGTemp *blocked = NULL;
+
+        again = moved = false;
+        for (int i = 0; i < s->nb_loop_regs; i++) {
+            TCGTemp *ts = s->loop_regs[i].ts;
+            TCGReg reg = s->loop_regs[i].reg;
+
+            if (ts->val_type == TEMP_VAL_REG && ts->reg == reg) {
+                continue;
+            }
+            if (s->reg_to_temp[reg]) {
+                blocked = s->reg_to_temp[reg];
+                again = true;
+                continue;
+            }
+            if (ts->val_type == TEMP_VAL_REG) {
+                bool ok = tcg_out_mov(s, ts->type, reg, ts->reg);
+                tcg_debug_assert(ok);
+                set_temp_val_reg(s, ts, reg);
+            } else {
+                temp_load(s, ts, (TCGRegSet)1 << reg, s->reserved_regs, 0);
+            }
+            moved = true;
+        }
+        if (again && !moved) {
+            /* A cycle: free one of the registers. */
+            TCGRegSet set = tcg_target_available_regs[blocked->type] &
+                            ~s->reserved_regs;
+
+            for (int i = 0; i < s->nb_loop_regs; i++) {
+                tcg_regset_reset_reg(set, s->loop_regs[i].reg);
+            }
+            for (int r = 0; r < TCG_TARGET_NB_REGS; r++) {
+                if (s->reg_to_temp[r]) {
+                    tcg_regset_reset_reg(set, r);
+                }
+            }
+            if (set) {
+                TCGReg reg = tcg_regset_first(set);
+                bool ok = tcg_out_mov(s, blocked->type, reg, blocked->reg);
+                tcg_debug_assert(ok);
+                set_temp_val_reg(s, blocked, reg);
+            } else {
+                temp_sync(s, blocked, s->reserved_regs, 0, -1);
+            }
+        }
+    } while (again);
+
+    tcg_out_loop_back(s, s->loop_top, offsetof(CPUState, neg.icount_decr.u32) -
+                                      sizeof(CPUState));
+
+    /* A request to exit: as if at the start of the TB. */
+    for (int i = 0; i < s->nb_loop_regs; i++) {
+        if (s->loop_regs[i].dirty) {
+            tcg_out_loop_save(s, s->loop_regs[i].ts, s->loop_regs[i].reg);
+        }
+    }
+    tcg_out_br(s, s->exitreq_label);
+
+    /* The end of the loop. */
+    if (s->loop_exit) {
+        const TCGOp *brcond = QTAILQ_PREV(op, link);
+
+        tcg_out_label(s, arg_label(brcond->args[3]));
+        for (int i = 0; i < s->nb_loop_regs; i++) {
+            if (s->loop_regs[i].save) {
+                tcg_out_loop_save(s, s->loop_regs[i].ts,
+                                  s->loop_regs[i].save_reg);
+            }
+        }
+        if (!next || next->opc != INDEX_op_set_label ||
+            arg_label(next->args[0]) != s->loop_exit) {
+            tcg_out_br(s, s->loop_exit);
+        }
+    }
+
+    for (int i = 0; i < s->nb_loop_regs; i++) {
+        set_temp_val_nonreg(s, s->loop_regs[i].ts, TEMP_VAL_MEM);
+    }
+    tcg_reg_alloc_bb_end(s, s->reserved_regs);
+}
+#endif
 
 /*
  * Specialized code generation for INDEX_op_mov_* with a constant.
@@ -7877,7 +8197,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
     }
 
     if (def->flags & TCG_OPF_COND_BRANCH) {
-        tcg_reg_alloc_cbranch(s, i_allocated_regs);
+        tcg_reg_alloc_cbranch(s, op, i_allocated_regs);
     } else if (def->flags & TCG_OPF_BB_END) {
         tcg_reg_alloc_bb_end(s, i_allocated_regs);
     } else {
@@ -9174,6 +9494,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     carry_from_add_pass(s);
     fold_inputs_pass(s);
     reachable_code_pass(s);
+    loop_pass(s);
     liveness_pass_0(s);
     liveness_pass_1(s);
     ca_changes = mul_pair_pass(s);
@@ -9322,6 +9643,20 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
         case INDEX_op_mb:
             tcg_out_mb(s, op->args[0]);
             break;
+#ifdef TCG_TARGET_HAS_loop_tb
+        case INDEX_op_loop_head:
+            tcg_reg_alloc_loop_head(s);
+            break;
+        case INDEX_op_loop_back:
+            tcg_reg_alloc_loop_back(s, op);
+            break;
+        case INDEX_op_brcond:
+            if (op_is_loop_exit(op)) {
+                tcg_reg_alloc_loop_exit(s, op);
+                break;
+            }
+            goto do_default;
+#endif
         default:
         do_default:
             /* Sanity check that we've not introduced any unhandled opcodes. */

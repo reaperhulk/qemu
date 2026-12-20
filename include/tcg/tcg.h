@@ -441,6 +441,21 @@ struct TCGContext {
 
     TCGLabel *exitreq_label;
 
+#ifdef TCG_TARGET_HAS_loop_tb
+    /* The loop from the end of this TB to its start, see loop_pass(). */
+    TCGOp *loop_op;             /* INDEX_op_loop_back, or NULL */
+    TCGLabel *loop_exit;        /* where the branch before loop_op goes */
+    const void *loop_top;
+    int nb_loop_regs;
+    struct {
+        TCGTemp *ts;
+        TCGReg reg;             /* at the start of the loop */
+        bool dirty;             /* the copy in env may be old */
+        bool save;              /* save @save_reg if the loop ends */
+        TCGReg save_reg;
+    } loop_regs[TCG_TARGET_NB_REGS];
+#endif
+
 #ifdef CONFIG_PLUGIN
     /*
      * We keep one plugin_tb struct per TCGContext. Note that on every TB

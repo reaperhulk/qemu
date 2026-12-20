@@ -54,6 +54,7 @@ typedef enum {
  * into a host fault as well, see host_signal_align_trap().
  */
 #define TCG_TARGET_HAS_INLINE_QEMU_LDST
+#define TCG_TARGET_HAS_loop_tb
 #define TCG_TARGET_NB_FAULT_REGS  32    /* X0 to X30, and SP */
 
 /*
