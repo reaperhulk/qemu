@@ -579,10 +579,12 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
     /* if the TB already exists, discard what we just translated */
     if (unlikely(existing_tb != tb)) {
-        uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
-
-        orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
-        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)orig_aligned);
+        /*
+         * If @tb is at the end of the region, it stays there unused until
+         * the next flush.
+         */
+        qatomic_set(&tcg_ctx->code_gen_ptr,
+                    MIN((void *)tb, (void *)gen_code_buf));
         qatomic_set(&tcg_ctx->code_gen_highwater, highwater);
         tcg_tb_remove(tb);
         return existing_tb;

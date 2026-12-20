@@ -77,6 +77,7 @@
 #define TCG_TARGET_HAS_mulu32_vec       1
 #define TCG_TARGET_HAS_merge64_vec      1
 
+#define TCG_TARGET_HAS_far_tb           1
 #define TCG_TARGET_HAS_rotl_imm         (cpuinfo & CPUINFO_BMI2)
 
 #define TCG_TARGET_HAS_qemu_cmpxchg_op

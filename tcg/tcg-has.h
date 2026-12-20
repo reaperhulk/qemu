@@ -59,6 +59,10 @@
 #ifndef TCG_TARGET_ADDCI_KEEPS_CARRY
 #define TCG_TARGET_ADDCI_KEEPS_CARRY    0
 #endif
+/* Whether the code of a TB may be far away from the TranslationBlock. */
+#ifndef TCG_TARGET_HAS_far_tb
+#define TCG_TARGET_HAS_far_tb           0
+#endif
 #ifndef TCG_TARGET_HAS_qemu_cmpxchg
 #define TCG_TARGET_HAS_qemu_cmpxchg     0
 #endif
