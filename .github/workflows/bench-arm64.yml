@@ -17,9 +17,7 @@ jobs:
           - {name: rel3, full: "cd1782ce9950776c195860896f2caf837f7aaee8"}
           - {name: main, full: "1d0c5c2d01713615c46f9db5c0507b4a2a4aa48f"}
           - {name: i1, full: "4eda58820cdb9fb5e8c44f5bb6bfb2174de5b9da"}
-          - {name: i2, full: "d04a8999a5f2ae2199ab9e45c1379d4140c22d67"}
-          - {name: x3, full: "5aae950f3c86a7a5b61b6d8700652efc94ecdd91"}
-          - {name: new, full: "ca2937261948265c362f7c1805c5b4a8d4a79be7"}
+          - {name: new, full: "986362fef4b4513ab82f056e11e455c0ac4c8900"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,4 +90,4 @@ jobs:
         with: {path: vg/guest, name: guest}
       - run: |
           sudo apt-get -qq update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends libc6-armhf-cross libgcc-s1-armhf-cross
-          cd vg && chmod +x qemu/* guest/* && python3 ../b/bench/bench.py main,rel3,i1,i2,x3,new
+          cd vg && chmod +x qemu/* guest/* && python3 ../b/bench/bench.py rel3,main,i1,new ${{ matrix.n }}

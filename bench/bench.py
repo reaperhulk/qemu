@@ -5,6 +5,9 @@ T = {"sha512": ("verified_garbage", "hashes::sha512::tests::incremental"),
      "rsas": ("tests", "wycheproof::rsa_pkcs1_enc::rsa_pkcs1_test"),
      "oaep": ("tests", "wycheproof::rsa_oaep::rsa_oaep_every_pair"),
      "dsa": ("verified_garbage", "dsa::tests::cavp_signatures_0"),
+     "shkeygen": ("tests", "acvp::slhdsa_shake_128s::keygen"),
+     "sha1": ("tests", "wycheproof::pbkdf2_sha1::pbkdf2_hmac_sha1_vectors"),
+     "bp512": ("tests", "rfc7027::brainpoolp512r1_ecdsa::ecdsa_and_invalid_keys"),
      "sm4": ("tests", "draft_ribose_sm4::sm4_ecb::repeated_example_6_encrypt"),
      "scrypt": ("tests", "rfc7914::rfc7914_vectors")}
 Q = sys.argv[1].split(",")
@@ -29,9 +32,9 @@ for r in range(7 if v3 else 4):
             res.setdefault((n, q), []).append(run(q, b, ["--exact", t, "--test-threads", "1"]))
 for n in T:
     print(f"ONE {part} {n:9}", " ".join(f"{q} {min(res[n, q]):.2f} {min(res[n, q]) / min(res[n, Q[0]]):.3f}" for q in Q), flush=True)
-if v3:
+if v3 or sys.argv[2] in ("1", "2", "3", "4"):
     tot = {}
-    S = ["rel3", "main", "new"]
+    S = ["rel3", "main", "i1", "new"]
     for r in range(3):
         for q in S if r % 2 == 0 else S[::-1]:
             tot.setdefault(q, []).append(sum(run(q, b, ["--test-threads", str(os.cpu_count())]) for b in ("tests", "verified_garbage")))
