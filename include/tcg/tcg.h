@@ -534,6 +534,15 @@ bool in_code_gen_buffer(const void *p);
  */
 #ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
 extern bool tcg_lazy_globals;
+
+/*
+ * Set if a 32-bit guest has guest_base 0, and an access that starts up to
+ * 4095 bytes above 4GiB or below 0 is sure to fault.  A backend can then put
+ * a constant offset into the host insn, although the sum does not wrap: a
+ * wrapped address would be in the first or the last page, which the guest
+ * cannot map.
+ */
+extern bool tcg_addr32_ofs;
 void tcg_restore_lazy_globals(const uint8_t *p, uint32_t n, uint32_t off,
                               void *env, const TCGFaultRegs *host);
 #else

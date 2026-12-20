@@ -13,7 +13,15 @@
 #define have_lse2   (cpuinfo & CPUINFO_LSE2)
 
 /* optional instructions */
-#define TCG_TARGET_HAS_extr_i64_i32     0
+/*
+ * The high half of a host register that holds a TCG_TYPE_I32 is zero:
+ * every insn with a W destination clears it.
+ */
+#define TCG_TARGET_I32_ZERO_EXTENDED
+#define TCG_TARGET_HAS_extr_i64_i32     1
+
+#define TCG_TARGET_HAS_fold_inputs
+#define TCG_TARGET_HAS_alu_sh
 
 /*
  * Without FEAT_LSE2, we must use LDXP+STXP to implement atomic 128-bit load,

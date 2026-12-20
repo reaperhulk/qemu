@@ -45,6 +45,7 @@
 #include "gdbstub/user.h"
 #include "accel/accel-ops.h"
 #include "tcg/startup.h"
+#include "tcg/tcg.h"
 #include "qemu/timer.h"
 #include "qemu/envlist.h"
 #include "qemu/guest-random.h"
@@ -956,6 +957,26 @@ int main(int argc, char **argv, char **envp)
     }
 
     g_free(target_environ);
+
+#if defined(TCG_TARGET_HAS_INLINE_QEMU_LDST) && TARGET_ABI_BITS == 32 && \
+    HOST_LONG_BITS == 64
+    /*
+     * See tcg_addr32_ofs.  No host address is mapped below 0, the guest
+     * cannot map page 0 (nor the last page, with a real 32-bit kernel), and
+     * the pages above 4GiB are reserved here.
+     */
+    if (guest_base == 0 && mmap_min_addr >= 4096) {
+        void *want = (void *)(uintptr_t)(1ull << 32);
+        void *got = mmap(want, 64 * KiB, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE |
+                         MAP_FIXED_NOREPLACE, -1, 0);
+        if (got == want) {
+            tcg_addr32_ofs = true;
+        } else if (got != MAP_FAILED) {
+            munmap(got, 64 * KiB);
+        }
+    }
+#endif
 
     if (qemu_loglevel_mask(CPU_LOG_PAGE)) {
         FILE *f = qemu_log_trylock();

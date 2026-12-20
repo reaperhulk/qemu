@@ -2211,7 +2211,7 @@ static bool tcg_target_qemu_ldst_may_call(TCGContext *s, MemOp opc)
 /*
  * Whether the displacement of a user-mode guest access can also hold @ofs.
  */
-static bool tcg_target_qemu_ldst_ofs_ok(int64_t ofs)
+static bool tcg_target_qemu_ldst_ofs_ok(MemOp opc, int64_t ofs)
 {
     if (tcg_use_softmmu) {
         return false;

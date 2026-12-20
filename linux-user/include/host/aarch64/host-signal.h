@@ -80,7 +80,7 @@ static inline bool host_signal_align_trap(host_sigcontext *uc,
         return false;
     }
     desc = pc[1];
-    *addr = uc->uc_mcontext.regs[desc & 31];
+    *addr = (int32_t)pc[2] + uc->uc_mcontext.regs[desc & 31];
     *is_write = desc & TCG_AARCH64_ALIGN_TRAP_WRITE;
     uc->uc_mcontext.pc =
         (uintptr_t)(pc - (desc >> TCG_AARCH64_ALIGN_TRAP_SHIFT));

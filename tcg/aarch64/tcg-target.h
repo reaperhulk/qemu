@@ -59,7 +59,8 @@ typedef enum {
 /*
  * The insn "ldr wzr, [x16]", which the backend emits for nothing else, with
  * an address in x16 that always faults.  The next word describes the guest
- * access that it stands in for.
+ * access that it stands in for, and the one after that is added to the
+ * address register.
  */
 #define TCG_AARCH64_ALIGN_TRAP        0xb940021fu
 #define TCG_AARCH64_ALIGN_TRAP_WRITE  (1u << 5)     /* bits 0-4: address reg */

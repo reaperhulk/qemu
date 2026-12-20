@@ -1605,7 +1605,8 @@ static void tcg_out_extu_i32_i64(TCGContext *s, TCGReg rd, TCGReg rn)
 
 static void tcg_out_extrl_i64_i32(TCGContext *s, TCGReg rd, TCGReg rn)
 {
-    tcg_out_mov(s, TCG_TYPE_I32, rd, rn);
+    /* Even for rd == rn: see TCG_TARGET_I32_ZERO_EXTENDED. */
+    tcg_out_ext32u(s, rd, rn);
 }
 
 static void tcg_out_mb(TCGContext *s, unsigned a0)
@@ -1624,6 +1625,7 @@ typedef struct {
     TCGReg base;
     TCGReg index;
     TCGType index_ext;
+    int32_t ofs;            /* only if index is XZR */
     TCGAtomAlign aa;
 } HostAddress;
 
@@ -1663,9 +1665,20 @@ static bool tcg_target_qemu_ldst_may_call(TCGContext *s, MemOp opc)
     return aa.align != 0 && !ldst_align_is_trap(opc, aa);
 }
 
-static bool tcg_target_qemu_ldst_ofs_ok(int64_t ofs)
+/*
+ * Whether one insn can add @ofs to the address register.  The alignment
+ * check looks only at the register, so @ofs must be a multiple of it.
+ */
+static bool tcg_target_qemu_ldst_ofs_ok(MemOp opc, int64_t ofs)
 {
-    return false;
+    unsigned size = opc & MO_SIZE;
+
+    if (tcg_use_softmmu || guest_base || size > MO_64 ||
+        (ofs & ((1 << memop_alignment_bits(opc)) - 1))) {
+        return false;
+    }
+    return (ofs >= -256 && ofs < 256) ||
+           (ofs >= 0 && ofs < 4096 && !(ofs & ((1 << size) - 1)));
 }
 
 /*
@@ -1693,6 +1706,7 @@ static void tcg_out_align_trap(TCGContext *s, TCGLabelQemuLdst *lb)
     tcg_out32(s, (trap - (lb->raddr - 1)) << TCG_AARCH64_ALIGN_TRAP_SHIFT |
                  (lb->is_ld ? 0 : TCG_AARCH64_ALIGN_TRAP_WRITE) |
                  lb->addr_reg);
+    tcg_out32(s, lb->addr_ofs);
 }
 
 static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
@@ -1756,6 +1770,7 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
                                              : MO_ATOM_IFALIGN,
                                    s_bits == MO_128);
     a_mask = (1 << h->aa.align) - 1;
+    h->ofs = s->qemu_ldst_ofs;
 
     if (tcg_use_softmmu) {
         unsigned s_mask = (1u << s_bits) - 1;
@@ -1827,6 +1842,7 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
             ldst->is_ld = is_ld;
             ldst->oi = oi;
             ldst->addr_reg = addr_reg;
+            ldst->addr_ofs = h->ofs;
 
             /* tst addr, #mask */
             tcg_out_logicali(s, Ilogic_imm_ANDSI, 0, TCG_REG_XZR, addr_reg,
@@ -1838,7 +1854,7 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
             s->lazy_insn = tcg_current_code_size(s);
         }
 
-        if (guest_base || addr_type == TCG_TYPE_I32) {
+        if (guest_base || (addr_type == TCG_TYPE_I32 && !tcg_addr32_ofs)) {
             h->base = TCG_REG_GUEST_BASE;
             h->index = addr_reg;
             h->index_ext = addr_type;
@@ -1852,37 +1868,43 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
     return ldst;
 }
 
+static void tcg_out_guest_ldst(TCGContext *s, AArch64Insn insn,
+                               TCGReg data_r, HostAddress h, MemOp memop)
+{
+    if (h.index == TCG_REG_XZR) {
+        tcg_out_ldst(s, insn, data_r, h.base, h.ofs, memop & MO_SIZE);
+    } else {
+        tcg_debug_assert(h.ofs == 0);
+        tcg_out_insn_ldst_reg(s, insn, data_r, h.base, h.index_ext, h.index);
+    }
+}
+
 static void tcg_out_qemu_ld_direct(TCGContext *s, MemOp memop, TCGType ext,
                                    TCGReg data_r, HostAddress h)
 {
     switch (memop & MO_SSIZE) {
     case MO_UB:
-        tcg_out_insn_ldst_reg(s, Ildst_imm_LDRB, data_r, h.base,
-                              h.index_ext, h.index);
+        tcg_out_guest_ldst(s, Ildst_imm_LDRB, data_r, h, memop);
         break;
     case MO_SB:
-        tcg_out_insn_ldst_reg(s, ext ? Ildst_imm_LDRSBX : Ildst_imm_LDRSBW,
-                              data_r, h.base, h.index_ext, h.index);
+        tcg_out_guest_ldst(s, ext ? Ildst_imm_LDRSBX
+                                  : Ildst_imm_LDRSBW, data_r, h, memop);
         break;
     case MO_UW:
-        tcg_out_insn_ldst_reg(s, Ildst_imm_LDRH, data_r, h.base, h.index_ext,
-                              h.index);
+        tcg_out_guest_ldst(s, Ildst_imm_LDRH, data_r, h, memop);
         break;
     case MO_SW:
-        tcg_out_insn_ldst_reg(s, ext ? Ildst_imm_LDRSHX : Ildst_imm_LDRSHW,
-                              data_r, h.base, h.index_ext, h.index);
+        tcg_out_guest_ldst(s, ext ? Ildst_imm_LDRSHX
+                                  : Ildst_imm_LDRSHW, data_r, h, memop);
         break;
     case MO_UL:
-        tcg_out_insn_ldst_reg(s, Ildst_imm_LDRW, data_r, h.base, h.index_ext,
-                              h.index);
+        tcg_out_guest_ldst(s, Ildst_imm_LDRW, data_r, h, memop);
         break;
     case MO_SL:
-        tcg_out_insn_ldst_reg(s, Ildst_imm_LDRSWX, data_r, h.base, h.index_ext,
-                              h.index);
+        tcg_out_guest_ldst(s, Ildst_imm_LDRSWX, data_r, h, memop);
         break;
     case MO_UQ:
-        tcg_out_insn_ldst_reg(s, Ildst_imm_LDRX, data_r, h.base, h.index_ext,
-                              h.index);
+        tcg_out_guest_ldst(s, Ildst_imm_LDRX, data_r, h, memop);
         break;
     default:
         g_assert_not_reached();
@@ -1894,20 +1916,16 @@ static void tcg_out_qemu_st_direct(TCGContext *s, MemOp memop,
 {
     switch (memop & MO_SIZE) {
     case MO_8:
-        tcg_out_insn_ldst_reg(s, Ildst_imm_STRB, data_r, h.base,
-                              h.index_ext, h.index);
+        tcg_out_guest_ldst(s, Ildst_imm_STRB, data_r, h, memop);
         break;
     case MO_16:
-        tcg_out_insn_ldst_reg(s, Ildst_imm_STRH, data_r, h.base,
-                              h.index_ext, h.index);
+        tcg_out_guest_ldst(s, Ildst_imm_STRH, data_r, h, memop);
         break;
     case MO_32:
-        tcg_out_insn_ldst_reg(s, Ildst_imm_STRW, data_r, h.base,
-                              h.index_ext, h.index);
+        tcg_out_guest_ldst(s, Ildst_imm_STRW, data_r, h, memop);
         break;
     case MO_64:
-        tcg_out_insn_ldst_reg(s, Ildst_imm_STRX, data_r, h.base,
-                              h.index_ext, h.index);
+        tcg_out_guest_ldst(s, Ildst_imm_STRX, data_r, h, memop);
         break;
     default:
         g_assert_not_reached();
@@ -2811,6 +2829,80 @@ static void tgen_xori(TCGContext *s, TCGType type,
 {
     tcg_out_logicali(s, Ilogic_imm_EORI, type, a0, a1, a2);
 }
+
+/* Which operations take a shifted second operand; they need no carry. */
+static bool tcg_target_alu_sh_ok(TCGOpcode opc)
+{
+    switch (opc) {
+    case INDEX_op_add:
+    case INDEX_op_sub:
+    case INDEX_op_and:
+    case INDEX_op_andc:
+    case INDEX_op_or:
+    case INDEX_op_xor:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool tcg_target_alu_sh_shift_ok(TCGOpcode opc, TCGOpcode shift)
+{
+    /* Only the logical insns can rotate. */
+    return shift != INDEX_op_rotr ||
+           (opc != INDEX_op_add && opc != INDEX_op_sub);
+}
+
+static void tgen_alu_sh(TCGContext *s, TCGType type, TCGReg ret, TCGReg a,
+                        TCGReg b, TCGOpcode opc, TCGOpcode shift,
+                        unsigned count)
+{
+    uint32_t insn;
+
+    switch (opc) {
+    case INDEX_op_add:
+        insn = Iaddsub_shift_ADD;
+        break;
+    case INDEX_op_sub:
+        insn = Iaddsub_shift_SUB;
+        break;
+    case INDEX_op_and:
+        insn = Ilogic_shift_AND;
+        break;
+    case INDEX_op_andc:
+        insn = Ilogic_shift_BIC;
+        break;
+    case INDEX_op_or:
+        insn = Ilogic_shift_ORR;
+        break;
+    case INDEX_op_xor:
+        insn = Ilogic_shift_EOR;
+        break;
+    default:
+        g_assert_not_reached();
+    }
+    switch (shift) {
+    case INDEX_op_shl:
+        break;
+    case INDEX_op_shr:
+        insn |= 1 << 22;
+        break;
+    case INDEX_op_sar:
+        insn |= 2 << 22;
+        break;
+    case INDEX_op_rotr:
+        insn |= 3 << 22;
+        break;
+    default:
+        g_assert_not_reached();
+    }
+    tcg_out32(s, insn | type << 31 | b << 16 | count << 10 | a << 5 | ret);
+}
+
+static const TCGOutOpAluSh outop_alu_sh = {
+    .base.static_constraint = C_O1_I2(r, r, r),
+    .out = tgen_alu_sh,
+};
 
 static const TCGOutOpBinary outop_xor = {
     .base.static_constraint = C_O1_I2(r, r, rL),

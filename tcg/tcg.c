@@ -102,6 +102,7 @@ struct TCGLabelQemuLdst {
     MemOpIdx oi;
     TCGType type;           /* result type of a load */
     TCGReg addr_reg;        /* reg index for guest virtual addr */
+    int32_t addr_ofs;       /* constant to add to it, see qemu_ldst_ofs */
     TCGReg datalo_reg;      /* reg index for low word to be loaded or stored */
     TCGReg datahi_reg;      /* reg index for high word to be loaded or stored */
     const tcg_insn_unit *raddr;   /* addr of the next IR of qemu_ld/st IR */
@@ -1074,6 +1075,15 @@ typedef struct TCGOutOpQemuCmpxchg {
                 TCGReg cmpv, TCGReg newv, MemOpIdx oi);
 } TCGOutOpQemuCmpxchg;
 
+/* The constant argument of INDEX_op_alu_sh: TCGOpcode, shift, count. */
+#define TCG_ALU_SH(OPC, SH, N)  ((OPC) << 16 | (SH) << 8 | (N))
+
+typedef struct TCGOutOpAluSh {
+    TCGOutOp base;
+    void (*out)(TCGContext *s, TCGType type, TCGReg ret, TCGReg a, TCGReg b,
+                TCGOpcode opc, TCGOpcode shift, unsigned count);
+} TCGOutOpAluSh;
+
 typedef struct TCGOutOpUnary {
     TCGOutOp base;
     void (*out_rr)(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1);
@@ -1171,6 +1181,9 @@ static const TCGOutOpLoad outop_ld = {
 
 /* Register allocation descriptions for every TCGOpcode. */
 static const TCGOutOp * const all_outop[NB_OPS] = {
+#ifdef TCG_TARGET_HAS_alu_sh
+    OUTOP(INDEX_op_alu_sh, TCGOutOpAluSh, outop_alu_sh),
+#endif
     OUTOP(INDEX_op_add, TCGOutOpBinary, outop_add),
     /* addc1o is implemented with set_carry + addcio */
     OUTOP(INDEX_op_addc1o, TCGOutOpBinary, outop_addcio),
@@ -2397,6 +2410,12 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
 
     case INDEX_op_qemu_cmpxchg:
         return TCG_TARGET_HAS_qemu_cmpxchg;
+    case INDEX_op_alu_sh:
+#ifdef TCG_TARGET_HAS_alu_sh
+        return true;
+#else
+        return false;
+#endif
 
     case INDEX_op_qemu_ld2:
     case INDEX_op_qemu_st2:
@@ -3898,6 +3917,7 @@ static bool op_call_clobber(TCGContext *s, const TCGOp *op,
  */
 #ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
 bool tcg_lazy_globals;
+bool tcg_addr32_ofs;
 #endif
 
 static bool op_lazy_globals(TCGContext *s, const TCGOp *op,
@@ -4077,9 +4097,265 @@ static void fold_ldst_offset_pass(TCGContext *s)
         }
         ofs = arg_temp(prev->args[2]);
         if (ofs->kind == TEMP_CONST && !op_call_clobber(s, op, def) &&
-            tcg_target_qemu_ldst_ofs_ok(ofs->val)) {
+            tcg_target_qemu_ldst_ofs_ok(get_memop(op->args[a + 1]), ofs->val)) {
             op->args[a] = prev->args[1];
             op->args[a + 1] = deposit64(op->args[a + 1], 32, 32, ofs->val);
+        }
+    }
+#endif
+}
+
+/*
+ * Forward pass that lets an operation take its input from further up:
+ * - with TCG_TARGET_I32_ZERO_EXTENDED, the zero-extension of a 32-bit value
+ *   is the 32-bit value itself,
+ * - with TCG_TARGET_HAS_alu_sh, the shift by a constant of an operand
+ *   becomes part of the operation,
+ * - with tcg_addr32_ofs, the constant offset of a 32-bit guest address
+ *   becomes part of the access, and an address that is known to be aligned
+ *   is not checked again.
+ * Liveness then deletes what has become unused.
+ */
+#ifdef TCG_TARGET_HAS_fold_inputs
+typedef struct FoldInfo {
+    uint32_t gen;       /* changes when the temp is written */
+    uint32_t src_gen;
+    TCGTemp *src;       /* NULL if nothing is known about the temp */
+    TCGOpcode opc;      /* temp = src OPC imm */
+    uint8_t align;      /* log2 of the known alignment */
+    int32_t imm;
+} FoldInfo;
+
+/* Shifts of the second operand that the first can be swapped with. */
+static bool fold_alu_sh_commutes(TCGOpcode opc)
+{
+    return opc != INDEX_op_sub && opc != INDEX_op_andc;
+}
+
+static void fold_addr32(TCGContext *s, TCGOp *op, FoldInfo *info)
+{
+    const TCGOpDef *def = &tcg_op_defs[op->opc];
+    int a = def->nb_oargs + def->nb_iargs - 1;
+    TCGTemp *addr = arg_temp(op->args[a]);
+    FoldInfo *fi = &info[temp_idx(addr)];
+    uint64_t oi = op->args[a + 1];
+    MemOp opc = get_memop(oi);
+    unsigned align = memop_alignment_bits(opc);
+    int32_t ofs = 0;
+
+    if (fi->src && fi->opc == INDEX_op_add &&
+        info[temp_idx(fi->src)].gen == fi->src_gen &&
+        !op_call_clobber(s, op, def) &&
+        tcg_target_qemu_ldst_ofs_ok(opc, fi->imm)) {
+        ofs = fi->imm;
+        addr = fi->src;
+        fi = &info[temp_idx(addr)];
+        op->args[a] = temp_arg(addr);
+        oi = deposit64(oi, 32, 32, ofs);
+    }
+    if (align) {
+        if (fi->align >= align) {
+            /* If offset, then by a multiple of the alignment. */
+            opc = (opc & ~MO_AMASK) | MO_UNALN;
+            oi = deposit64(oi, 0, 32, make_memop_idx(opc, get_mmuidx(oi)));
+        } else if (op->opc == INDEX_op_qemu_ld ||
+                   op->opc == INDEX_op_qemu_st) {
+            fi->align = align;
+        }
+    }
+    op->args[a + 1] = oi;
+}
+#endif
+
+static void fold_inputs_pass(TCGContext *s)
+{
+#ifdef TCG_TARGET_HAS_fold_inputs
+    FoldInfo *info = tcg_malloc(sizeof(FoldInfo) * s->nb_temps);
+    bool addr32 = !tcg_use_softmmu && tcg_addr32_ofs &&
+                  s->addr_type == TCG_TYPE_I32;
+    TCGOp *op;
+
+    memset(info, 0, sizeof(FoldInfo) * s->nb_temps);
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+        TCGType type = TCGOP_TYPE(op);
+        int nb_o = def->nb_oargs;
+        TCGTemp *src = NULL;
+        TCGOpcode src_opc = 0;
+        unsigned align = 0;
+        int64_t imm = 0;
+        int nb_zext = 0;
+
+        switch (op->opc) {
+        case INDEX_op_insn_start:
+        case INDEX_op_discard:
+            if (op->opc == INDEX_op_discard) {
+                info[temp_idx(arg_temp(op->args[0]))].gen++;
+            }
+            continue;
+        case INDEX_op_call:
+            nb_o = TCGOP_CALLO(op);
+            for (int i = 0; i < nb_o; i++) {
+                FoldInfo *fi = &info[temp_idx(arg_temp(op->args[i]))];
+                fi->gen++;
+                fi->src = NULL;
+                fi->align = 0;
+            }
+            if (!(tcg_call_flags(op) & (TCG_CALL_NO_WRITE_GLOBALS |
+                                        TCG_CALL_NO_READ_GLOBALS))) {
+                for (int i = 0; i < s->nb_globals; i++) {
+                    info[i].gen++;
+                    info[i].src = NULL;
+                    info[i].align = 0;
+                }
+            }
+            continue;
+        case INDEX_op_add:
+        case INDEX_op_sub:
+        case INDEX_op_mul:
+        case INDEX_op_and:
+        case INDEX_op_or:
+        case INDEX_op_xor:
+        case INDEX_op_andc:
+        case INDEX_op_deposit:
+        case INDEX_op_brcond:
+            nb_zext = 2;
+            break;
+        case INDEX_op_setcond:
+            nb_zext = 2;
+            break;
+        case INDEX_op_shl:
+        case INDEX_op_shr:
+        case INDEX_op_sar:
+        case INDEX_op_extract:
+        case INDEX_op_extrh_i64_i32:
+        case INDEX_op_st:
+        case INDEX_op_qemu_st:
+            nb_zext = 1;
+            break;
+        default:
+            break;
+        }
+
+#ifdef TCG_TARGET_I32_ZERO_EXTENDED
+        if (type == TCG_TYPE_I64) {
+            for (int i = nb_o; i < nb_o + nb_zext; i++) {
+                FoldInfo *fi = &info[temp_idx(arg_temp(op->args[i]))];
+
+                if (fi->src && fi->opc == INDEX_op_extu_i32_i64 &&
+                    info[temp_idx(fi->src)].gen == fi->src_gen) {
+                    op->args[i] = temp_arg(fi->src);
+                }
+            }
+        }
+#endif
+#ifdef TCG_TARGET_HAS_alu_sh
+        if (tcg_target_alu_sh_ok(op->opc)) {
+            for (int i = 2; i > 0; i--) {
+                FoldInfo *fi = &info[temp_idx(arg_temp(op->args[i]))];
+
+                if (fi->src &&
+                    (fi->opc == INDEX_op_shl || fi->opc == INDEX_op_shr ||
+                     fi->opc == INDEX_op_sar || fi->opc == INDEX_op_rotr) &&
+                    arg_temp(op->args[i])->type == type &&
+                    info[temp_idx(fi->src)].gen == fi->src_gen &&
+                    arg_temp(op->args[3 - i])->kind != TEMP_CONST &&
+                    tcg_target_alu_sh_shift_ok(op->opc, fi->opc)) {
+                    TCGOp *n = tcg_op_insert_before(s, op, INDEX_op_alu_sh,
+                                                    type, 4);
+                    n->args[0] = op->args[0];
+                    n->args[1] = op->args[3 - i];
+                    n->args[2] = temp_arg(fi->src);
+                    n->args[3] = TCG_ALU_SH(op->opc, fi->opc, fi->imm);
+                    tcg_op_remove(s, op);
+                    op = n;
+                    def = &tcg_op_defs[op->opc];
+                    break;
+                }
+                if (!fold_alu_sh_commutes(op->opc)) {
+                    break;
+                }
+            }
+        }
+#endif
+        if (addr32 &&
+            (op->opc == INDEX_op_qemu_ld || op->opc == INDEX_op_qemu_st)) {
+            fold_addr32(s, op, info);
+        }
+
+        /* What is known about the output? */
+        switch (op->opc) {
+        case INDEX_op_extu_i32_i64:
+            src = arg_temp(op->args[1]);
+            src_opc = INDEX_op_extu_i32_i64;
+            break;
+        case INDEX_op_mov:
+            src = arg_temp(op->args[1]);
+            if (src->kind != TEMP_CONST && type == TCG_TYPE_I32) {
+                src_opc = INDEX_op_add;
+            } else {
+                src = NULL;
+            }
+            break;
+        case INDEX_op_add:
+        case INDEX_op_shl:
+        case INDEX_op_shr:
+        case INDEX_op_sar:
+        case INDEX_op_rotr:
+        case INDEX_op_rotl:
+            if (arg_temp(op->args[2])->kind != TEMP_CONST ||
+                (op->opc == INDEX_op_add && type != TCG_TYPE_I32)) {
+                break;
+            }
+            src = arg_temp(op->args[1]);
+            src_opc = op->opc;
+            imm = arg_temp(op->args[2])->val;
+            if (src_opc == INDEX_op_rotl) {
+                src_opc = INDEX_op_rotr;
+                imm = -imm & (tcg_type_size(type) * 8 - 1);
+            }
+            break;
+        default:
+            break;
+        }
+        if (src && src_opc == INDEX_op_add) {
+            FoldInfo *fi = &info[temp_idx(src)];
+
+            align = fi->align;
+            if (imm) {
+                align = MIN(align, ctz32(imm));
+            }
+            if (fi->src && fi->opc == INDEX_op_add &&
+                info[temp_idx(fi->src)].gen == fi->src_gen) {
+                /* Go on to where the address comes from. */
+                imm = (int32_t)(imm + fi->imm);
+                src = fi->src;
+            }
+        }
+
+        for (int i = 0; i < nb_o; i++) {
+            FoldInfo *fi = &info[temp_idx(arg_temp(op->args[i]))];
+            fi->gen++;
+            fi->src = NULL;
+            fi->align = 0;
+        }
+        if (src) {
+            FoldInfo *fi = &info[temp_idx(arg_temp(op->args[0]))];
+
+            if (src != arg_temp(op->args[0])) {
+                fi->src = src;
+                fi->src_gen = info[temp_idx(src)].gen;
+                fi->opc = src_opc;
+                fi->imm = imm;
+            }
+            fi->align = align;
+        }
+
+        /* Other code may jump to a label, with other values in the temps. */
+        if (op->opc == INDEX_op_set_label ||
+            ((def->flags & TCG_OPF_BB_END) &&
+             !(def->flags & TCG_OPF_COND_BRANCH))) {
+            memset(info, 0, sizeof(FoldInfo) * s->nb_temps);
         }
     }
 #endif
@@ -7850,6 +8126,14 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
         }
         break;
 
+#ifdef TCG_TARGET_HAS_alu_sh
+    case INDEX_op_alu_sh:
+        outop_alu_sh.out(s, type, new_args[0], new_args[1], new_args[2],
+                         new_args[3] >> 16, (new_args[3] >> 8) & 0xff,
+                         new_args[3] & 0xff);
+        break;
+#endif
+
 #ifdef TCG_TARGET_HAS_qemu_cmpxchg_op
     case INDEX_op_qemu_cmpxchg:
         s->qemu_ldst_ofs = 0;
@@ -8134,6 +8418,12 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
             /* ENV should not be modified.  */
             tcg_debug_assert(!temp_readonly(ts));
 
+#ifdef TCG_TARGET_I32_ZERO_EXTENDED
+            if (ts->type == TCG_TYPE_I32) {
+                /* The C ABI does not say what the high half is. */
+                tcg_out_ext32u(s, reg, reg);
+            }
+#endif
             set_temp_val_reg(s, ts, reg);
             ts->mem_coherent = 0;
         }
@@ -8774,6 +9064,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     extract_from_shifts_pass(s);
     rotl_imm_pass(s);
     carry_from_add_pass(s);
+    fold_inputs_pass(s);
     reachable_code_pass(s);
     liveness_pass_0(s);
     liveness_pass_1(s);
