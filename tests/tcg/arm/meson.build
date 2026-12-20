@@ -37,6 +37,7 @@ tests += {
   'pcalign-a32.c': {'cflags': ['-marm']},
   'issue4448.c': {},
   'test-arm-opt-ror.c': {'cflags': ['-marm']},
+  'fault-regs.c': {'cflags': ['-marm', '-march=armv7-a', '-mfpu=neon', '-pthread']},
 }
 
 # Vector SHA1
