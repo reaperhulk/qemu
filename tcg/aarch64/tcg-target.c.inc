@@ -2214,31 +2214,71 @@ static void tcg_out_bcond_label(TCGContext *s, TCGCond c, TCGLabel *l)
     tcg_out_reloc(s, s->code_ptr, R_AARCH64_CONDBR19, l, 0);
     tcg_out_insn(s, bcond_imm, B_C, c, 0);
 }
+/* ch:x = y * m + x + ci, all of 64 bits.  Clobber y and lo. */
+static void tcg_out_mul_row(TCGContext *s, TCGReg ch, TCGReg x, TCGReg y,
+                            TCGReg m, TCGReg ci, TCGReg lo)
+{
+    tcg_out_insn(s, rrrr, MADD, TCG_TYPE_I64, lo, y, m, TCG_REG_XZR);
+    tcg_out_insn(s, rrr, UMULH, TCG_TYPE_I64, y, y, m);
+    tcg_out_insn(s, addsub_shift, ADDS, TCG_TYPE_I64, x, x, lo);
+    if (ci == TCG_REG_XZR) {
+        tcg_out_insn(s, rrr_sf, ADC, TCG_TYPE_I64, ch, y, TCG_REG_XZR);
+        return;
+    }
+    tcg_out_insn(s, rrr_sf, ADC, TCG_TYPE_I64, y, y, TCG_REG_XZR);
+    tcg_out_insn(s, addsub_shift, ADDS, TCG_TYPE_I64, x, x, ci);
+    tcg_out_insn(s, rrr_sf, ADC, TCG_TYPE_I64, ch, y, TCG_REG_XZR);
+}
+
+/* CBZ to a label. */
+static void tcg_out_cbz_label(TCGContext *s, TCGType ext, TCGReg rt,
+                              TCGLabel *l)
+{
+    tcg_out_reloc(s, s->code_ptr, R_AARCH64_CONDBR19, l, 0);
+    tcg_out_insn(s, cbz, CBZ, ext, rt, 0);
+}
 
 /*
- * See TCGMulRows.  Both values of j are done at once, with 64-bit words, as
- * c[i] depends only on its own chain.  This needs all loads before the store
- * of the same iteration, which is right if t does not overlap p[].  All
- * accesses come before anything changes, so that at @resume the state is that
- * of the start of an iteration.
+ * See TCGMulRows.  Write P and Q for p[0] and p[1], B for 2**32, and all
+ * words of 64 bits.  The rows of P can be added to t at once, as they are
+ *     P[2 + j] * m[0] + P[1 + j] * m[2]
+ * for word j: P[2 + j] is multiplied by m[0] there and by m[2] one word
+ * later, so by m[0] + m[2] * B in all.  Only P[1] * m[2] is left over, for
+ * the first word.  It fits in a carry of 64 bits with c[0] and c[2], which
+ * are unchanged until the fast loop ends.  The same is done for Q, m[1] and
+ * m[3].
+ *
+ * This gives the right t, but not the four carries.  These are the high
+ * halves of sums whose top words are still in memory at the end, as t is
+ * stored 8 bytes below where it is loaded.  Add these up as the rows would
+ * do, but without what is carried into the top words, less than 4 * B.  The
+ * high halves are right unless that amount could make a low half overflow.
+ * If so, do all again by rows, for which the carries that the loop started
+ * with and the t that it loaded are needed, and the latter is what it has
+ * stored minus all that was added.
  */
 static void tcg_out_mul_rows(TCGContext *s, const TCGMulRowsRegs *r)
 {
     /* This is before the first guest insn, so TMP2 is free as well. */
-    const TCGReg n0 = TCG_REG_TMP2, lo = TCG_REG_TMP1, x = r->tmp[0];
-    const TCGReg irq = TCG_REG_TMP0;
+    const TCGReg n0 = TCG_REG_TMP2, lo = TCG_REG_TMP1, irq = TCG_REG_TMP0;
+    const TCGReg x = r->tmp[0], y = r->tmp[1];
+    const TCGReg *k = &r->tmp[2], *m = &r->tmp[4];
+    const TCGReg *h = &r->tmp[2], end = r->tmp[2];
     TCGLabel *skip = gen_new_label(), *loop = gen_new_label();
-    TCGLabel *resume = gen_new_label();
+    TCGLabel *resume = gen_new_label(), *again = gen_new_label();
+    TCGLabel *redo = gen_new_label(), *done = gen_new_label();
     TranslationBlock *tb = s->gen_tb;
     const void *start = tcg_splitwx_to_rx(s->code_buf);
 
     if (tcg_use_softmmu || guest_base || !tcg_addr32_ofs) {
         return;
     }
+    tcg_debug_assert(r->ofs[0] == 8 && r->ofs[1] == 8 &&
+                     r->ofs[2] == 4 && r->ofs[3] == 4);
 
-    /* 4 <= n < 4096 */
-    tcg_out_insn(s, addsub_imm, SUBI, TCG_TYPE_I32, x, r->n, 4);
-    tcg_out_insn(s, addsub_imm, SUBSI, TCG_TYPE_I32, TCG_REG_XZR, x, 4092);
+    /* 8 <= n < 4096 */
+    tcg_out_insn(s, addsub_imm, SUBI, TCG_TYPE_I32, x, r->n, 8);
+    tcg_out_insn(s, addsub_imm, SUBSI, TCG_TYPE_I32, TCG_REG_XZR, x, 4088);
     tcg_out_bcond_label(s, TCG_COND_GEU, skip);
     /* No overlap of t[0 ... n - 1] and p[i][0 ... n + 3]. */
     tcg_out_ubfm(s, TCG_TYPE_I32, lo, r->n, 29, 28); /* n * 8 */
@@ -2252,31 +2292,26 @@ static void tcg_out_mul_rows(TCGContext *s, const TCGMulRowsRegs *r)
     }
     tcg_out_movr(s, TCG_TYPE_I32, n0, r->n);
 
-    tcg_out_label(s, loop);
+    /* No guest register changes before the last access of an iteration. */
     tb->fast_start = tcg_splitwx_to_rx(s->code_ptr) - start;
-    tcg_out_ldst(s, Ildst_imm_LDRX, x, r->t, 8, 3);
-    for (int i = 0; i < 4; i++) {
-        tcg_out_ldst(s, Ildst_imm_LDRX, r->tmp[1 + i], r->p[i], r->ofs[i], 3);
+    for (int i = 0; i < 2; i++) {
+        tcg_out_ldst(s, Ildst_imm_LDRW, y, r->p[i], 4, 2);
+        tcg_out_insn(s, rrrr, MADD, TCG_TYPE_I64, k[i], y, r->m[2 + i],
+                     r->c[i]);
+        tcg_out_insn(s, addsub_shift, ADD, TCG_TYPE_I64,
+                     k[i], k[i], r->c[2 + i]);
+        tcg_out_insn(s, addsub_realshift, ADD_LSL, TCG_TYPE_I64,
+                     m[i], r->m[i], r->m[2 + i], 32);
     }
-    for (int i = 0; i < 4; i++) {
-        TCGReg y = r->tmp[1 + i], hi = i == 3 ? r->tmp[5] : y;
-
-        tcg_out_insn(s, rrrr, MADD, TCG_TYPE_I64, lo, y, r->m[i],
-                     TCG_REG_XZR);
-        tcg_out_insn(s, rrr, UMULH, TCG_TYPE_I64, hi, y, r->m[i]);
-        tcg_out_insn(s, addsub_shift, ADDS, TCG_TYPE_I64, x, x, lo);
-        tcg_out_insn(s, rrr_sf, ADC, TCG_TYPE_I64, hi, hi, TCG_REG_XZR);
-        tcg_out_insn(s, addsub_shift, ADDS, TCG_TYPE_I64, x, x, r->c[i]);
-        tcg_out_insn(s, rrr_sf, ADC, TCG_TYPE_I64, hi, hi, TCG_REG_XZR);
+    tcg_out_label(s, loop);
+    tcg_out_ldst(s, Ildst_imm_LDRX, x, r->t, 8, 3);
+    for (int i = 0; i < 2; i++) {
+        tcg_out_ldst(s, Ildst_imm_LDRX, y, r->p[i], 8, 3);
+        tcg_out_mul_row(s, k[i], x, y, m[i], k[i], lo);
     }
     tcg_out_ldst(s, Ildst_imm_STRX, x, r->t, 0, 3);
     tb->fast_end = tcg_splitwx_to_rx(s->code_ptr) - start;
 
-    for (int i = 0; i < 4; i++) {
-        tcg_out_movr(s, TCG_TYPE_I32, r->c[i], r->tmp[i == 3 ? 5 : 1 + i]);
-    }
-    tcg_out_ubfm(s, TCG_TYPE_I64, r->x, x, 32, 63);
-    tcg_out_ubfm(s, TCG_TYPE_I64, r->y, r->tmp[4], 32, 63);
     tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I32, r->t, r->t, 8);
     tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I32, r->p[0], r->p[0], 8);
     tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I32, r->p[1], r->p[1], 8);
@@ -2292,6 +2327,54 @@ static void tcg_out_mul_rows(TCGContext *s, const TCGMulRowsRegs *r)
     tb->fast_resume = tcg_splitwx_to_rx(s->code_ptr) - start;
     tcg_out_insn(s, addsub_shift, SUBS, TCG_TYPE_I32, TCG_REG_XZR, r->n, n0);
     tcg_out_bcond_label(s, TCG_COND_EQ, skip);
+
+    /* The carries, from the top words. */
+    tcg_out_ldst(s, Ildst_imm_LDRX, x, r->t, 0, 3);
+    for (int i = 0; i < 4; i++) {
+        tcg_out_ldst(s, Ildst_imm_LDRX, y, r->p[i], r->ofs[i] - 8, 3);
+        tcg_out_mul_row(s, h[i], x, y, r->m[i], TCG_REG_XZR, lo);
+        /* Is x >= 2**64 - 4 * B? */
+        tcg_out_insn(s, addsub_shift, SUB, TCG_TYPE_I64, lo, TCG_REG_XZR, x);
+        tcg_out_insn(s, addsub_imm, SUBI, TCG_TYPE_I64, lo, lo, 1);
+        tcg_out_ubfm(s, TCG_TYPE_I64, lo, lo, 34, 63);
+        tcg_out_cbz_label(s, TCG_TYPE_I64, lo, redo);
+    }
+    for (int i = 0; i < 4; i++) {
+        tcg_out_movr(s, TCG_TYPE_I32, r->c[i], h[i]);
+    }
+    tcg_out_br(s, done);
+
+    /* Go back to the start, and do all by rows. */
+    tcg_out_label(s, redo);
+    tcg_out_movr(s, TCG_TYPE_I32, end, r->t);
+    tcg_out_insn(s, addsub_shift, SUB, TCG_TYPE_I32, lo, r->n, n0);
+    tcg_out_insn(s, addsub_realshift, ADD_LSL, TCG_TYPE_I32,
+                 r->t, r->t, lo, 2);
+    tcg_out_insn(s, addsub_realshift, ADD_LSL, TCG_TYPE_I32,
+                 r->p[0], r->p[0], lo, 2);
+    tcg_out_insn(s, addsub_realshift, ADD_LSL, TCG_TYPE_I32,
+                 r->p[1], r->p[1], lo, 2);
+    tcg_out_label(s, again);
+    tcg_out_ldst(s, Ildst_imm_LDRX, x, r->t, 0, 3);
+    for (int i = 0; i < 4; i++) {
+        tcg_out_ldst(s, Ildst_imm_LDRX, y, r->p[i], r->ofs[i], 3);
+        tcg_out_insn(s, rrrr, MSUB, TCG_TYPE_I64, x, y, r->m[i], x);
+        tcg_out_insn(s, addsub_shift, SUB, TCG_TYPE_I64, x, x, r->c[i]);
+    }
+    for (int i = 0; i < 4; i++) {
+        tcg_out_ldst(s, Ildst_imm_LDRX, y, r->p[i], r->ofs[i], 3);
+        tcg_out_mul_row(s, r->c[i], x, y, r->m[i], r->c[i], lo);
+    }
+    tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I32, r->t, r->t, 8);
+    tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I32, r->p[0], r->p[0], 8);
+    tcg_out_insn(s, addsub_imm, ADDI, TCG_TYPE_I32, r->p[1], r->p[1], 8);
+    tcg_out_insn(s, addsub_shift, SUBS, TCG_TYPE_I32, TCG_REG_XZR, r->t, end);
+    tcg_out_bcond_label(s, TCG_COND_NE, again);
+
+    /* What else the loop sets: the last words stored and loaded, and flags. */
+    tcg_out_label(s, done);
+    tcg_out_ldst(s, Ildst_imm_LDRW, r->x, r->t, -4, 2);
+    tcg_out_ldst(s, Ildst_imm_LDRW, r->y, r->p[1], 0, 2);
     for (int i = 0; i < 2; i++) {
         if (r->equal_n_ofs[i] < 0) {
             tcg_out_movr(s, TCG_TYPE_I32, r->equal_n[i], r->n);
