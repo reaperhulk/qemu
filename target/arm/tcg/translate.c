@@ -754,6 +754,7 @@ static inline void gen_bx(DisasContext *s, TCGv_i32 var)
     tcg_gen_andi_i32(cpu_R[15], var, ~1);
     tcg_gen_andi_i32(var, var, 1);
     store_cpu_field(var, thumb);
+    s->jmp_thumb = var;
     s->pc_save = -1;
 }
 
@@ -1325,6 +1326,38 @@ void write_neon_element64(TCGv_i64 src, int reg, int ele, MemOp memop)
     }
 }
 
+/*
+ * Go on with the TB for the pc that has been stored.  Since @s was started,
+ * nothing that arm_get_tb_cpu_state() looks at may have changed other than
+ * the pc and, if s->jmp_thumb says so, env->thumb.
+ */
+static void gen_goto_ptr_same_state(DisasContext *s)
+{
+    CPUARMTBFlags flags = arm_tbflags_from_tb(s->base.tb);
+    TCGv_i64 pc, cs_base;
+
+    /* In an IT block, condexec_bits in env may not be 0. */
+    if (arm_dc_feature(s, ARM_FEATURE_M) || s->condexec_mask) {
+        tcg_gen_lookup_and_goto_ptr();
+        return;
+    }
+    DP_TBFLAG_AM32(flags, CONDEXEC, 0);
+    if (s->jmp_thumb) {
+        TCGv_i64 t = tcg_temp_new_i64();
+
+        DP_TBFLAG_AM32(flags, THUMB, 0);
+        tcg_gen_extu_i32_i64(t, s->jmp_thumb);
+        tcg_gen_shli_i64(t, t, R_TBFLAG_AM32_THUMB_SHIFT);
+        cs_base = tcg_temp_new_i64();
+        tcg_gen_ori_i64(cs_base, t, flags.flags2);
+    } else {
+        cs_base = tcg_constant_i64(flags.flags2);
+    }
+    pc = tcg_temp_new_i64();
+    tcg_gen_extu_i32_i64(pc, cpu_R[15]);
+    translator_lookup_and_goto_ptr_cs_base(&s->base, pc, cs_base);
+}
+
 static void gen_goto_ptr(void)
 {
     tcg_gen_lookup_and_goto_ptr();
@@ -1355,7 +1388,7 @@ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
         tcg_gen_exit_tb(s->base.tb, tb_slot_idx);
     } else {
         gen_update_pc(s, diff);
-        gen_goto_ptr();
+        gen_goto_ptr_same_state(s);
     }
     s->base.is_jmp = DISAS_NORETURN;
 }
@@ -5487,6 +5520,7 @@ static bool trans_BLX_i(DisasContext *s, arg_BLX_i *a)
     }
     gen_pc_plus_diff(s, cpu_R[14], curr_insn_len(s) | s->thumb);
     store_cpu_field_constant(!s->thumb, thumb);
+    s->jmp_thumb = tcg_constant_i32(!s->thumb);
     /* This jump is computed from an aligned PC: subtract off the low bits. */
     gen_jmp(s, jmp_diff(s, a->imm - (s->pc_curr & 3)));
     return true;
@@ -6433,6 +6467,7 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
 
     dc->isar = &cpu->isar;
     dc->condjmp = 0;
+    dc->jmp_thumb = NULL;
     dc->pc_save = dc->base.pc_first;
     dc->aarch64 = false;
     dc->thumb = EX_TBFLAG_AM32(tb_flags, THUMB);
@@ -6939,9 +6974,10 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
             break;
         case DISAS_UPDATE_NOCHAIN:
             gen_update_pc(dc, curr_insn_len(dc));
-            /* fall through */
-        case DISAS_JUMP:
             gen_goto_ptr();
+            break;
+        case DISAS_JUMP:
+            gen_goto_ptr_same_state(dc);
             break;
         case DISAS_UPDATE_EXIT:
             gen_update_pc(dc, curr_insn_len(dc));
@@ -6986,6 +7022,7 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
 
     if (dc->condjmp) {
         /* "Condition failed" instruction codepath for the branch/trap insn */
+        dc->jmp_thumb = NULL;
         set_disas_label(dc, dc->condlabel);
         gen_set_condexec(dc);
         if (unlikely(dc->ss_active)) {

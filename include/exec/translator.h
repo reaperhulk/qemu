@@ -178,6 +178,18 @@ void translator_lookup_and_goto_ptr_same_state(DisasContextBase *db,
                                                TCGv_i64 pc);
 
 /**
+ * translator_lookup_and_goto_ptr_cs_base
+ * @db: Disassembly context
+ * @pc: the next guest pc, already stored in env
+ * @cs_base: the cs_base that get_tb_cpu_state() will return for it
+ *
+ * Like translator_lookup_and_goto_ptr_same_state(), where cs_base may
+ * differ from that of this TB.
+ */
+void translator_lookup_and_goto_ptr_cs_base(DisasContextBase *db,
+                                            TCGv_i64 pc, TCGv_i64 cs_base);
+
+/**
  * translator_io_start
  * @db: Disassembly context
  *

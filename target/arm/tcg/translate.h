@@ -59,6 +59,11 @@ typedef struct DisasContext {
     vaddr pc_save;
     vaddr page_start;
     uint32_t insn;
+    /*
+     * AArch32: env->thumb after the branch that ends the TB, or NULL if
+     * that is the same as @thumb.
+     */
+    TCGv_i32 jmp_thumb;
     /* Nonzero if this instruction has been conditionally skipped.  */
     int condjmp;
     /* The label that will be jumped to when the instruction is skipped.  */

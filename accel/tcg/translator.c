@@ -157,6 +157,13 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
 void translator_lookup_and_goto_ptr_same_state(DisasContextBase *db,
                                                TCGv_i64 pc)
 {
+    translator_lookup_and_goto_ptr_cs_base(db, pc,
+                                           tcg_constant_i64(db->tb->cs_base));
+}
+
+void translator_lookup_and_goto_ptr_cs_base(DisasContextBase *db,
+                                            TCGv_i64 pc, TCGv_i64 cs_base)
+{
 #if defined(CONFIG_USER_ONLY) && HOST_LONG_BITS == 64
     const uint32_t no_probe = CF_COUNT_MASK | CF_NO_GOTO_PTR | CF_SINGLE_STEP |
                               CF_MEMI_ONLY | CF_USE_ICOUNT | CF_NOIRQ |
@@ -201,7 +208,7 @@ void translator_lookup_and_goto_ptr_same_state(DisasContextBase *db,
         tcg_gen_ld_i64(t, e, offsetof(CPUJumpCache, array[0].pc));
         tcg_gen_brcond_i64(TCG_COND_NE, t, pc, miss);
         tcg_gen_ld_i64(t, p, offsetof(TranslationBlock, cs_base));
-        tcg_gen_brcondi_i64(TCG_COND_NE, t, tb->cs_base, miss);
+        tcg_gen_brcond_i64(TCG_COND_NE, t, cs_base, miss);
         both = HOST_BIG_ENDIAN
                ? deposit64(cflags, 32, 32, tb->flags)
                : deposit64(tb->flags, 32, 32, cflags);
