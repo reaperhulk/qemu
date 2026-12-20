@@ -36,6 +36,8 @@
 #define TCG_TARGET_HAS_extr_i64_i32     1
 
 #define TCG_TARGET_HAS_fold_inputs
+#define TCG_TARGET_HAS_mul_rows
+#define TCG_TARGET_MUL_ROWS_IN_ENV
 
 #define TCG_TARGET_HAS_qemu_ldst_i128   (cpuinfo & CPUINFO_ATOMIC_VMOVDQA)
 

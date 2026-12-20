@@ -1095,7 +1095,10 @@ typedef struct TCGOutOpAluSh {
                 TCGOpcode opc, TCGOpcode shift, unsigned count);
 } TCGOutOpAluSh;
 
-/* The host registers for TCGMulRows. */
+/*
+ * The host registers for TCGMulRows, unless TCG_TARGET_MUL_ROWS_IN_ENV: then
+ * the fast loop runs before the globals are loaded into registers.
+ */
 typedef struct TCGMulRowsRegs {
     int t, p[4], m[4], c[4], n, x, y, equal_n[2], zero, one;
     int ofs[4];
@@ -8218,7 +8221,7 @@ static int tcg_loop_output_reg(TCGContext *s, const TCGOp *op, TCGTemp *ts,
     return -1;
 }
 
-#ifdef TCG_TARGET_HAS_mul_rows
+#if defined(TCG_TARGET_HAS_mul_rows) && !defined(TCG_TARGET_MUL_ROWS_IN_ENV)
 /* Return the register of @ts in the loop, or -1 if it has none. */
 static int loop_reg_of(TCGContext *s, const TCGTemp *ts, bool written)
 {
@@ -8281,6 +8284,11 @@ static void tcg_reg_alloc_mul_rows(TCGContext *s)
 static void tcg_reg_alloc_loop_head(TCGContext *s)
 {
     tcg_reg_alloc_bb_end(s, s->reserved_regs);
+#ifdef TCG_TARGET_MUL_ROWS_IN_ENV
+    if (s->has_mul_rows) {
+        tcg_out_mul_rows(s, &s->mul_rows);
+    }
+#endif
     for (int i = 0; i < s->nb_loop_regs; i++) {
         TCGTemp *ts = s->loop_regs[i].ts;
 
@@ -8295,7 +8303,7 @@ static void tcg_reg_alloc_loop_head(TCGContext *s)
         /* None was spilled for another. */
         tcg_debug_assert(s->loop_regs[i].ts->val_type == TEMP_VAL_REG);
     }
-#ifdef TCG_TARGET_HAS_mul_rows
+#if defined(TCG_TARGET_HAS_mul_rows) && !defined(TCG_TARGET_MUL_ROWS_IN_ENV)
     if (s->has_mul_rows) {
         tcg_reg_alloc_mul_rows(s);
     }
