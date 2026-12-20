@@ -1,19 +1,25 @@
 # Builds the qemu-user binaries that pyca/verified-garbage's CI runs its
-# PPC64LE and RISC-V tests under, tests them, and publishes them as a
-# GitHub Release.
+# tests under, tests them, and publishes them as a GitHub Release:
+#
+# * qemu-riscv64 and qemu-ppc64le, for x86-64 Linux hosts, which run the
+#   PPC64LE and RISC-V tests on x86-64 runners;
+# * qemu-arm, for arm64 Linux hosts, which runs the ARMv7 and Thumb tests on
+#   arm64 runners whose cores have no AArch32.
 #
 # A push of a tag `vg-YYYYMMDD.N` builds, tests and publishes. A manual run
 # (workflow_dispatch) builds and tests only, as a dry run. The tag must point
 # at a commit that has this file, since a tag push runs the workflow as it is
 # at that commit.
 #
-# The binaries are static (no dependency on the runner's glibc or glib) and
-# built for x86-64-v3, the least CI has. TCG's x86-64 backend chooses
-# between AVX2 and AVX-512 at run time, so the same binary runs on every CI
-# host: the smoke test runs verified-garbage's tests natively, on whichever
-# path the runner's CPU takes, and again under the distribution's
-# qemu-x86_64 presenting a Haswell (AVX2, no AVX-512), so that the AVX2 path
-# is always tested.
+# The binaries are static, with no dependency on the runner's glibc or glib.
+# The x86-64 ones are built for x86-64-v3, the least CI has. TCG's x86-64
+# backend chooses between AVX2 and AVX-512 at run time, so the same binary
+# runs on every CI host: the smoke test runs verified-garbage's tests
+# natively, on whichever path the runner's CPU takes, and again under the
+# distribution's qemu-x86_64 presenting a Haswell (AVX2, no AVX-512), so that
+# the AVX2 path is always tested. The arm64 one is built for the baseline
+# Armv8.0-A; TCG's arm64 backend detects the rest (LSE atomics, ...) at run
+# time.
 
 name: vg release
 
@@ -29,20 +35,38 @@ on:
 permissions:
   contents: read
 
-env:
-  TARGETS: riscv64-linux-user,ppc64le-linux-user
-  CROSS_PACKAGES: >-
-    gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
-    gcc-powerpc64le-linux-gnu libc6-dev-ppc64el-cross
-
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    name: build (${{ matrix.host }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: x86_64
+            os: ubuntu-24.04
+            targets: riscv64-linux-user,ppc64le-linux-user
+            binaries: qemu-riscv64 qemu-ppc64le
+            options: >-
+              -Dx86_version=3
+              --cross-cc-riscv64=riscv64-linux-gnu-gcc
+              --cross-cc-ppc64le=powerpc64le-linux-gnu-gcc
+            cross-packages: >-
+              gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
+              gcc-powerpc64le-linux-gnu libc6-dev-ppc64el-cross
+          - host: aarch64
+            os: ubuntu-24.04-arm
+            targets: arm-linux-user
+            binaries: qemu-arm
+            options: --cross-cc-arm=arm-linux-gnueabihf-gcc
+            cross-packages: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install build dependencies
+        env:
+          CROSS_PACKAGES: ${{ matrix.cross-packages }}
         run: |
           sudo apt-get -qq update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends \
@@ -50,74 +74,104 @@ jobs:
       # Tests are enabled only for tests/tcg, which the cross compilers
       # build; they do not change the emulators.
       - name: Configure
+        env:
+          TARGETS: ${{ matrix.targets }}
+          OPTIONS: ${{ matrix.options }}
         run: |
           mkdir build
           cd build
-          ../configure --static -Dx86_version=3 --target-list="$TARGETS" \
+          ../configure --static --target-list="$TARGETS" $OPTIONS \
             --without-default-features --disable-system --disable-tools \
             --disable-docs --disable-debug-info --disable-containers \
             --enable-tests \
-            --cross-cc-riscv64=riscv64-linux-gnu-gcc \
-            --cross-cc-ppc64le=powerpc64le-linux-gnu-gcc \
             | tee configure.log
       - name: Build
         working-directory: build
-        run: ninja qemu-riscv64 qemu-ppc64le
+        env:
+          BINARIES: ${{ matrix.binaries }}
+        run: ninja $BINARIES
       - name: Run tests/tcg
         working-directory: build
+        env:
+          TARGETS: ${{ matrix.targets }}
         run: |
-          pyvenv/bin/meson test --print-errorlogs --num-processes "$(nproc)" \
-            --suite tcg-riscv64-linux-user --suite tcg-ppc64le-linux-user
+          suites=$(echo "$TARGETS" | tr , '\n' | sed 's/^/--suite tcg-/')
+          pyvenv/bin/meson test --print-errorlogs --num-processes "$(nproc)" $suites
       - name: Package
         env:
           REF_NAME: ${{ github.ref_name }}
+          BINARIES: ${{ matrix.binaries }}
+          HOST: ${{ matrix.host }}
         run: |
           mkdir dist
-          for q in qemu-riscv64 qemu-ppc64le; do
+          for q in $BINARIES; do
             strip -o "dist/$q" "build/$q"
           done
           {
             echo "ref: $REF_NAME"
             echo "commit: $GITHUB_SHA"
             echo "upstream version: $(cat VERSION)"
+            echo "host: $HOST Linux; binaries: $BINARIES"
             echo "built on: $(. /etc/os-release && echo "$PRETTY_NAME"), $(gcc --version | head -n1)"
             echo "configure: $(sed -n 's/^# Configured with: //p' build/config.log)"
             echo
-            dist/qemu-riscv64 --version | head -n1
-          } > dist/build-info.txt
-          cat dist/build-info.txt
+            "dist/${BINARIES%% *}" --version | head -n1
+          } > "dist/build-info-$HOST.txt"
+          cat "dist/build-info-$HOST.txt"
           file dist/qemu-*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist
+          name: dist-${{ matrix.host }}
           path: dist/
           if-no-files-found: error
 
   # verified-garbage's tests, cross-compiled as its CI builds them, under
-  # the new binary.
+  # the new binary. The ARM targets always run under qemu-arm, even on a
+  # runner whose cores have AArch32 (where verified-garbage's ci/arm32-run
+  # would run them natively).
   smoke-test:
+    name: smoke-test (${{ matrix.target }})
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - guest: riscv64
+          - host: x86_64
+            os: ubuntu-24.04
+            qemu: riscv64
             target: riscv64gc-unknown-linux-gnu
             cross: riscv64-linux-gnu
+            libc: riscv64
             # As verified-garbage's CI: the Rust target's baseline, RV64GC.
             cpu: rv64
-          - guest: ppc64le
+          - host: x86_64
+            os: ubuntu-24.04
+            qemu: ppc64le
             target: powerpc64le-unknown-linux-gnu
             cross: powerpc64le-linux-gnu
-            cpu: ""
+            libc: ppc64el
+          - host: aarch64
+            os: ubuntu-24.04-arm
+            qemu: arm
+            target: armv7-unknown-linux-gnueabihf
+            cross: arm-linux-gnueabihf
+            libc: armhf
+          # The same ARM code assembled as T32 (verified-garbage's
+          # rust-thumb job).
+          - host: aarch64
+            os: ubuntu-24.04-arm
+            qemu: arm
+            target: thumbv7neon-unknown-linux-gnueabihf
+            cross: arm-linux-gnueabihf
+            libc: armhf
     env:
       WYCHEPROOF_ROOT: ${{ github.workspace }}/wycheproof
       CARGO_BUILD_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: dist
+          name: dist-${{ matrix.host }}
           path: dist
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -130,36 +184,45 @@ jobs:
           repository: C2SP/wycheproof
           path: wycheproof
           persist-credentials: false
-      # qemu-user only for qemu-x86_64, which runs the new binary on a
-      # Haswell below.
+      # qemu-user only on x86-64, for qemu-x86_64, which runs the new binary
+      # on a Haswell below.
       - name: Install the cross toolchain
+        env:
+          HOST: ${{ matrix.host }}
+          CROSS: ${{ matrix.cross }}
+          LIBC: ${{ matrix.libc }}
+          TARGET: ${{ matrix.target }}
         run: |
+          extra=
+          if [ "$HOST" = x86_64 ]; then extra=qemu-user; fi
           sudo apt-get -qq update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends \
-            qemu-user "gcc-${{ matrix.cross }}" "libc6-dev-$(echo '${{ matrix.guest }}' | sed 's/ppc64le/ppc64el/')-cross"
-          rustup toolchain install stable --profile minimal --target "${{ matrix.target }}"
+            $extra "gcc-$CROSS" "libc6-dev-$LIBC-cross"
+          rustup toolchain install stable --profile minimal --target "$TARGET"
           rustup default stable
       - name: Set up the runner
         env:
           TARGET: ${{ matrix.target }}
           CROSS: ${{ matrix.cross }}
-          GUEST: ${{ matrix.guest }}
+          QEMU: ${{ matrix.qemu }}
           QEMU_CPU: ${{ matrix.cpu }}
         run: |
           chmod +x dist/qemu-*
-          qemu="$GITHUB_WORKSPACE/dist/qemu-$GUEST"
+          qemu="$GITHUB_WORKSPACE/dist/qemu-$QEMU"
           "$qemu" --version
           var=$(echo "$TARGET" | tr a-z- A-Z_)
           {
-            echo "LINKER_VAR=CARGO_TARGET_${var}_LINKER"
             echo "RUNNER_VAR=CARGO_TARGET_${var}_RUNNER"
             echo "CARGO_TARGET_${var}_LINKER=$CROSS-gcc"
             echo "QEMU_RUN=$qemu ${QEMU_CPU:+-cpu $QEMU_CPU }-L /usr/$CROSS"
           } | tee -a "$GITHUB_ENV"
-          if grep -qw avx512bw /proc/cpuinfo; then
-            echo "::notice::$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-): has AVX-512, so the native run tests TCG's AVX-512 path"
+          model=$(grep -m1 -E '^(model name|CPU part)' /proc/cpuinfo | cut -d: -f2-)
+          if [ "$(uname -m)" = aarch64 ]; then
+            echo "::notice::CPU part$model: $(grep -m1 '^Features' /proc/cpuinfo | cut -d: -f2-)"
+          elif grep -qw avx512bw /proc/cpuinfo; then
+            echo "::notice::$model: has AVX-512, so the native run tests TCG's AVX-512 path"
           else
-            echo "::notice::$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-): no AVX-512, so the native run tests TCG's AVX2 path"
+            echo "::notice::$model: no AVX-512, so the native run tests TCG's AVX2 path"
           fi
       - name: Build verified-garbage's tests
         working-directory: vg
@@ -170,6 +233,7 @@ jobs:
       # The outer QEMU makes this about 20 times slower: only tests that
       # use the guest's vector and scalar crypto code heavily.
       - name: Run vector-heavy tests on a Haswell (AVX2, no AVX-512)
+        if: ${{ matrix.host == 'x86_64' }}
         working-directory: vg
         run: |
           env "$RUNNER_VAR=qemu-x86_64 -cpu Haswell $QEMU_RUN" \
@@ -186,32 +250,36 @@ jobs:
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: dist
+          pattern: dist-*
+          merge-multiple: true
           path: dist
       - name: Checksums
         working-directory: dist
         run: |
           chmod +x qemu-*
-          sha256sum qemu-riscv64 qemu-ppc64le | tee SHA256SUMS
+          sha256sum qemu-* | tee SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: |
-            dist/qemu-riscv64
-            dist/qemu-ppc64le
+          subject-path: dist/qemu-*
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           {
-            echo "qemu-user for pyca/verified-garbage's CI: static, x86-64-v3."
+            echo "qemu-user for pyca/verified-garbage's CI, static:"
+            echo
+            echo "* qemu-riscv64, qemu-ppc64le: x86-64 Linux hosts (x86-64-v3)"
+            echo "* qemu-arm: arm64 Linux hosts"
             echo
             echo '```'
-            cat dist/build-info.txt
-            echo
             cat dist/SHA256SUMS
+            for f in dist/build-info-*.txt; do
+              echo
+              cat "$f"
+            done
             echo '```'
           } > notes.md
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$TAG" --notes-file notes.md \
-            dist/qemu-riscv64 dist/qemu-ppc64le dist/SHA256SUMS dist/build-info.txt
+            dist/qemu-* dist/SHA256SUMS dist/build-info-*.txt
