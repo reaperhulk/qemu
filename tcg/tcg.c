@@ -1101,6 +1101,8 @@ typedef struct TCGOutOpAluSh {
  */
 typedef struct TCGMulRowsRegs {
     int t, p[4], m[4], c[4], n, x, y, equal_n[2], zero, one;
+    /* If not -1, the last four have no register, but are here in env. */
+    int equal_n_ofs[2], zero_ofs, one_ofs;
     int ofs[4];
     TCGReg tmp[6];
 } TCGMulRowsRegs;
@@ -8235,6 +8237,23 @@ static int loop_reg_of(TCGContext *s, const TCGTemp *ts, bool written)
 }
 
 /*
+ * As above, for a global that the loop only writes.  Set @ofs to where it
+ * is in env if it has no register, which is so if loop_cmp_pass() has
+ * removed it from the loop; then the result is that of a register.
+ */
+static int loop_flag_of(TCGContext *s, const TCGTemp *ts, int *ofs)
+{
+    *ofs = -1;
+    for (int i = 0; i < s->nb_loop_regs; i++) {
+        if (s->loop_regs[i].ts == ts) {
+            return s->loop_regs[i].dirty ? s->loop_regs[i].reg : -1;
+        }
+    }
+    *ofs = ts->mem_offset;
+    return 0;
+}
+
+/*
  * Run all but the last iterations of a loop as in TCGMulRows faster.  The
  * last one is left to the ordinary code, which can end the loop.
  */
@@ -8251,10 +8270,12 @@ static void tcg_reg_alloc_mul_rows(TCGContext *s)
     REG(n, m->n, true);
     REG(x, m->x, true);
     REG(y, m->y, true);
-    REG(zero, m->zero, true);
-    REG(one, m->one, true);
-    REG(equal_n[0], m->equal_n[0], true);
-    REG(equal_n[1], m->equal_n[1], true);
+    bad |= (r.zero = loop_flag_of(s, m->zero, &r.zero_ofs));
+    bad |= (r.one = loop_flag_of(s, m->one, &r.one_ofs));
+    for (int i = 0; i < 2; i++) {
+        bad |= (r.equal_n[i] = loop_flag_of(s, m->equal_n[i],
+                                            &r.equal_n_ofs[i]));
+    }
     for (int i = 0; i < 4; i++) {
         REG(p[i], m->p[i], true);
         REG(c[i], m->c[i], true);

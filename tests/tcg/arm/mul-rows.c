@@ -39,7 +39,10 @@ typedef struct {
         NAME ":\n"                                              \
         "push {r4-r11, lr}\n"                                   \
         "push {r0}\n"                                           \
+        "ldr r1, [r0, #56]\n"                                   \
+        "msr cpsr_f, r1\n"                                      \
         "ldm r0, {r0-r12, lr}\n"                                \
+        "b " NAME "_loop\n"     /* start a TB, with any flags */ \
         ".globl " NAME "_loop\n"                                \
         NAME "_loop:\n" NOP                                     \
         ROW(U, "8", "4", "0") ROW(U, "12", "8", "4")            \
@@ -166,6 +169,7 @@ int main(void)
         if (rnd() % 4 == 0) {
             a.r[12] = a.r[4];
         }
+        a.cpsr = rnd() & 0xf8000000;
         a.r[13] = rnd() % 8 ? 2 + rnd() % 64 * 2 : rnd() % 4096;
         b = a;
 

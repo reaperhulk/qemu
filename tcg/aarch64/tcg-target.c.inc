@@ -2292,10 +2292,24 @@ static void tcg_out_mul_rows(TCGContext *s, const TCGMulRowsRegs *r)
     tb->fast_resume = tcg_splitwx_to_rx(s->code_ptr) - start;
     tcg_out_insn(s, addsub_shift, SUBS, TCG_TYPE_I32, TCG_REG_XZR, r->n, n0);
     tcg_out_bcond_label(s, TCG_COND_EQ, skip);
-    tcg_out_movr(s, TCG_TYPE_I32, r->equal_n[0], r->n);
-    tcg_out_movr(s, TCG_TYPE_I32, r->equal_n[1], r->n);
-    tcg_out_movi(s, TCG_TYPE_I32, r->zero, 0);
-    tcg_out_movi(s, TCG_TYPE_I32, r->one, 1);
+    for (int i = 0; i < 2; i++) {
+        if (r->equal_n_ofs[i] < 0) {
+            tcg_out_movr(s, TCG_TYPE_I32, r->equal_n[i], r->n);
+        } else {
+            tcg_out_st(s, TCG_TYPE_I32, r->n, TCG_AREG0, r->equal_n_ofs[i]);
+        }
+    }
+    if (r->zero_ofs < 0) {
+        tcg_out_movi(s, TCG_TYPE_I32, r->zero, 0);
+    } else {
+        tcg_out_st(s, TCG_TYPE_I32, TCG_REG_XZR, TCG_AREG0, r->zero_ofs);
+    }
+    if (r->one_ofs < 0) {
+        tcg_out_movi(s, TCG_TYPE_I32, r->one, 1);
+    } else {
+        tcg_out_movi(s, TCG_TYPE_I32, lo, 1);
+        tcg_out_st(s, TCG_TYPE_I32, lo, TCG_AREG0, r->one_ofs);
+    }
     tcg_out_label(s, skip);
 }
 
