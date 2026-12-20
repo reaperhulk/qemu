@@ -5137,7 +5137,7 @@ static void fold_inputs_pass(TCGContext *s)
             src = arg_temp(op->args[1]);
             src2 = arg_temp(op->args[2]);
             src_opc = INDEX_op_mul;
-            if (op->args[0] == op->args[2] || src2->kind == TEMP_CONST) {
+            if (op->args[0] == op->args[2]) {
                 src = NULL;
             }
             break;
