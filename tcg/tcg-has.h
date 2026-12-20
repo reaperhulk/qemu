@@ -52,6 +52,13 @@
 #ifndef TCG_TARGET_HAS_merge64_vec
 #define TCG_TARGET_HAS_merge64_vec      0
 #endif
+/* Whether these leave the host carry alone, see TCG_TARGET_HAS_carry_reuse. */
+#ifndef TCG_TARGET_MUL_KEEPS_CARRY
+#define TCG_TARGET_MUL_KEEPS_CARRY      0
+#endif
+#ifndef TCG_TARGET_ADDCI_KEEPS_CARRY
+#define TCG_TARGET_ADDCI_KEEPS_CARRY    0
+#endif
 #ifndef TCG_TARGET_HAS_qemu_cmpxchg
 #define TCG_TARGET_HAS_qemu_cmpxchg     0
 #endif

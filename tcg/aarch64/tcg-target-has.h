@@ -25,6 +25,9 @@
 #define TCG_TARGET_HAS_madd
 #define TCG_TARGET_HAS_sub_flags
 #define TCG_TARGET_HAS_guest_slots
+#define TCG_TARGET_HAS_carry_reuse
+#define TCG_TARGET_MUL_KEEPS_CARRY      1
+#define TCG_TARGET_ADDCI_KEEPS_CARRY    1
 
 /* With CASAL and LDADDAL; see gen_inline_cmpxchg. */
 #define TCG_TARGET_HAS_qemu_cmpxchg_op

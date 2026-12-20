@@ -2208,6 +2208,70 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
     tcg_out_bti(s, BTI_J);
 }
 
+/*
+ * Return true if the code for @op does not change the host carry.  Only
+ * insns that are there to set flags do, and none of these ops needs one.
+ */
+static bool tcg_target_op_keeps_carry(TCGContext *s, const TCGOp *op)
+{
+    switch (op->opc) {
+    case INDEX_op_mov:
+    case INDEX_op_add:
+    case INDEX_op_addci:
+    case INDEX_op_alu_sh:
+    case INDEX_op_and:
+    case INDEX_op_andc:
+    case INDEX_op_bswap16:
+    case INDEX_op_bswap32:
+    case INDEX_op_bswap64:
+    case INDEX_op_deposit:
+    case INDEX_op_eqv:
+    case INDEX_op_ext_i32_i64:
+    case INDEX_op_extu_i32_i64:
+    case INDEX_op_extract:
+    case INDEX_op_extract2:
+    case INDEX_op_extrh_i64_i32:
+    case INDEX_op_extrl_i64_i32:
+    case INDEX_op_ld:
+    case INDEX_op_ld32s:
+    case INDEX_op_ld32u:
+    case INDEX_op_madd:
+    case INDEX_op_mb:
+    case INDEX_op_mul:
+    case INDEX_op_mulsh:
+    case INDEX_op_muluh:
+    case INDEX_op_neg:
+    case INDEX_op_not:
+    case INDEX_op_or:
+    case INDEX_op_orc:
+    case INDEX_op_rotl:
+    case INDEX_op_rotr:
+    case INDEX_op_sar:
+    case INDEX_op_sextract:
+    case INDEX_op_shl:
+    case INDEX_op_shr:
+    case INDEX_op_st:
+    case INDEX_op_st32:
+    case INDEX_op_sub:
+    case INDEX_op_xor:
+        return true;
+    case INDEX_op_qemu_ld:
+    case INDEX_op_qemu_st:
+        /* An alignment check sets flags, and so does a TLB lookup. */
+        if (!tcg_use_softmmu) {
+            MemOp opc = get_memop(op->args[2]);
+
+            return (opc & MO_SIZE) <= MO_64 &&
+                   atom_and_align_for_opc(s, opc, have_lse2 ? MO_ATOM_WITHIN16
+                                                            : MO_ATOM_IFALIGN,
+                                          false).align == 0;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
 /* Jump back to @top unless the 32-bit value at env + @ofs is negative. */
 static void tcg_out_loop_back(TCGContext *s, const tcg_insn_unit *top,
                               intptr_t ofs)
