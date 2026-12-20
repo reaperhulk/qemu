@@ -19,6 +19,7 @@
  */
 #define TCG_TARGET_I32_ZERO_EXTENDED
 #define TCG_TARGET_HAS_extr_i64_i32     1
+#define TCG_TARGET_HAS_extr_high_first
 
 #define TCG_TARGET_HAS_fold_inputs
 #define TCG_TARGET_HAS_alu_sh

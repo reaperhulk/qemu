@@ -1723,8 +1723,18 @@ void tcg_gen_concat_i32_i64(TCGv_i64 dest, TCGv_i32 low, TCGv_i32 high)
 
 void tcg_gen_extr_i64_i32(TCGv_i32 lo, TCGv_i32 hi, TCGv_i64 arg)
 {
+    /*
+     * The last one may use the register of @arg.  Where a shift has an output
+     * of its own, that is best for the low half, which may need no insn then.
+     * Where a shift replaces its input, it saves a copy for the high half.
+     */
+#ifdef TCG_TARGET_HAS_extr_high_first
+    tcg_gen_extrh_i64_i32(hi, arg);
+    tcg_gen_extrl_i64_i32(lo, arg);
+#else
     tcg_gen_extrl_i64_i32(lo, arg);
     tcg_gen_extrh_i64_i32(hi, arg);
+#endif
 }
 
 void tcg_gen_extr32_i64(TCGv_i64 lo, TCGv_i64 hi, TCGv_i64 arg)
