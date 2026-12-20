@@ -2272,18 +2272,21 @@ static bool tcg_target_op_keeps_carry(TCGContext *s, const TCGOp *op)
     }
 }
 
-/* Jump back to @top unless the 32-bit value at env + @ofs is negative. */
+/*
+ * Jump back to @top unless the 32-bit value at env + @ofs is negative.
+ * Load it into @tmp.
+ */
 static void tcg_out_loop_back(TCGContext *s, const tcg_insn_unit *top,
-                              intptr_t ofs)
+                              intptr_t ofs, TCGReg tmp)
 {
     ptrdiff_t diff;
 
-    tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_TMP0, TCG_AREG0, ofs);
+    tcg_out_ld(s, TCG_TYPE_I32, tmp, TCG_AREG0, ofs);
     diff = top - s->code_ptr;
     if (diff == sextract64(diff, 0, 14)) {
-        tcg_out_insn(s, tbz, TBZ, TCG_REG_TMP0, 31, diff);
+        tcg_out_insn(s, tbz, TBZ, tmp, 31, diff);
     } else {
-        tcg_out_insn(s, tbz, TBNZ, TCG_REG_TMP0, 31, 2);
+        tcg_out_insn(s, tbz, TBNZ, tmp, 31, 2);
         tcg_out_insn(s, branch, B, diff - 2);
     }
 }
