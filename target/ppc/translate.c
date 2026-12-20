@@ -4172,10 +4172,8 @@ static bool trans_LQARX(DisasContext *ctx, arg_LQARX *a)
     tcg_gen_extr_i128_i64(cpu_gpr[a->rt + 1], cpu_gpr[a->rt], t16);
     tcg_gen_mov_tl(cpu_reserve, EA);
     tcg_gen_movi_tl(cpu_reserve_length, 16);
-    tcg_gen_st_i64(cpu_gpr[a->rt], tcg_env,
-                   offsetof(CPUPPCState, reserve_val));
-    tcg_gen_st_i64(cpu_gpr[a->rt + 1], tcg_env,
-                   offsetof(CPUPPCState, reserve_val2));
+    tcg_gen_mov_tl(cpu_reserve_val, cpu_gpr[a->rt]);
+    tcg_gen_mov_tl(cpu_reserve_val2, cpu_gpr[a->rt + 1]);
 #else
     qemu_build_not_reached();
 #endif
