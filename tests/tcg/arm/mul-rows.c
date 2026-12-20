@@ -33,8 +33,9 @@ typedef struct {
     "ldr r3, [ip, #" L "]\n" U("r5", "r9")                      \
     "ldr r3, [r4, #" L "]\n" U("r11", "r10")                    \
     "str r6, [r0, #" T "]\n"
-#define LOOP(NAME, NOP, U)                                      \
-    asm(".text\n.arm\n.balign 64\n.globl " NAME "\n"            \
+#define LOOP(NAME, MODE, NOP, U, LABEL)                         \
+    asm(".text\n.syntax unified\n" MODE "\n.balign 64\n"        \
+        ".globl " NAME "\n"                                     \
         ".type " NAME ", %function\n"                           \
         NAME ":\n"                                              \
         "push {r4-r11, lr}\n"                                   \
@@ -44,13 +45,13 @@ typedef struct {
         "ldm r0, {r0-r12, lr}\n"                                \
         "b " NAME "_loop\n"     /* start a TB, with any flags */ \
         ".globl " NAME "_loop\n"                                \
-        NAME "_loop:\n" NOP                                     \
+        NAME "_loop:\n1:\n" NOP                                 \
         ROW(U, "8", "4", "0") ROW(U, "12", "8", "4")            \
         "add r0, r0, #8\n"                                      \
         "add ip, ip, #8\n"                                      \
         "add r4, r4, #8\n"                                      \
         "subs lr, lr, #2\n"                                     \
-        "bne " NAME "_loop\n"                                   \
+        "bne " LABEL "\n"                                       \
         "push {r0}\n"                                           \
         "ldr r0, [sp, #4]\n"                                    \
         "add r0, r0, #4\n"                                      \
@@ -60,15 +61,35 @@ typedef struct {
         "mrs r1, cpsr\n"                                        \
         "str r1, [r0, #52]\n"                                   \
         "pop {r0}\n"                                            \
-        "pop {r4-r11, pc}\n")
+        "pop {r4-r11, pc}\n"                                    \
+        COMPILER_MODE)
 
-LOOP("fast0", "", UMAAL0);
-LOOP("fast1", "", UMAAL1);
-LOOP("slow", "nop\n", UMAAL0);
+#ifdef __thumb__
+#define COMPILER_MODE  ".thumb\n"
+#else
+#define COMPILER_MODE  ".arm\n"
+#endif
+
+/* A branch to a global label is always 32 bits wide in T32. */
+LOOP("fast0", ".arm", "", UMAAL0, "1b");
+LOOP("fast1", ".arm", "", UMAAL1, "fast1_loop");
+LOOP("slow", ".arm", "nop\n", UMAAL0, "1b");
+LOOP("fast0t", ".thumb", "", UMAAL0, "1b");
+LOOP("fast1t", ".thumb", "", UMAAL1, "fast1t_loop");
+LOOP("slowt", ".thumb", "nop\n", UMAAL0, "1b");
 
 typedef void Fn(State *);
-Fn fast0, fast1, slow;
+Fn fast0, fast1, slow, fast0t, fast1t, slowt;
 extern char fast0_loop[], fast1_loop[], slow_loop[];
+extern char fast0t_loop[], fast1t_loop[], slowt_loop[];
+
+static const struct {
+    Fn *fn;
+    char *loop;
+} fast[4] = {
+    { fast0, fast0_loop }, { fast1, fast1_loop },
+    { fast0t, fast0t_loop }, { fast1t, fast1t_loop },
+};
 
 static State *cur;
 static uint32_t cur_loop;
@@ -152,7 +173,7 @@ int main(void)
     sigaction(SIGALRM, &st, NULL);
     setitimer(ITIMER_REAL, &it, NULL);
 
-    for (int i = 0; i < 40000; i++) {
+    for (int i = 0; i < 80000; i++) {
         State a = { }, b;
         uint8_t *p = mem + page;
         uint32_t base = rnd() % (3 * page), near = rnd() % 2 ? 600 : 0;
@@ -173,16 +194,16 @@ int main(void)
         a.r[13] = rnd() % 8 ? 2 + rnd() % 64 * 2 : rnd() % 4096;
         b = a;
 
-        if (i & 1) {
-            run(fast1, fast1_loop, &a);
-        } else {
-            run(fast0, fast0_loop, &a);
-        }
+        run(fast[i % 4].fn, fast[i % 4].loop, &a);
         memcpy(result, p, 2 * page);
         memcpy(p, init, 2 * page);
-        run(slow, slow_loop, &b);
+        if (i & 2) {
+            run(slowt, slowt_loop, &b);
+        } else {
+            run(slow, slow_loop, &b);
+        }
         if (b.addr) {
-            b.pc -= 4;          /* the nop */
+            b.pc -= i & 2 ? 2 : 4;  /* the nop */
             faults++;
         } else {
             whole++;

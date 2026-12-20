@@ -1378,7 +1378,54 @@ static uint32_t arm_ldl_code(CPUARMState *env, DisasContextBase *s,
     return translator_ldl_end(env, s, addr, sctlr_b ? MO_BE : MO_LE);
 }
 
+static uint16_t arm_lduw_code(CPUARMState *env, DisasContextBase* s,
+                              uint32_t addr, bool sctlr_b);
+
 #ifdef CONFIG_USER_ONLY
+/*
+ * Return the A32 encoding of the T32 insn at *pc, and advance *pc, if it is
+ * one that gen_mul_rows() looks for, other than the branch; or 0.
+ */
+static uint32_t mul_rows_t32_insn(CPUARMState *env, DisasContext *s,
+                                  uint32_t *pc)
+{
+    uint32_t h1 = arm_lduw_code(env, &s->base, *pc, s->sctlr_b), h2;
+    uint32_t rn = extract32(h1, 0, 4) << 16, rd;
+
+    *pc += 2;
+    if ((h1 & 0xf000) == 0x6000) {          /* LDR, STR (immediate), T1 */
+        return (h1 & 0x0800 ? 0xe5900000 : 0xe5800000) |
+               extract32(h1, 3, 3) << 16 | extract32(h1, 0, 3) << 12 |
+               extract32(h1, 6, 5) << 2;
+    }
+    if (h1 < 0xe800) {
+        return 0;
+    }
+    h2 = arm_lduw_code(env, &s->base, *pc, s->sctlr_b);
+    *pc += 2;
+    rd = extract32(h2, 12, 4) << 12;
+    switch (h1 & 0xfff0) {
+    case 0xf8d0:                            /* LDR (immediate), T3 */
+        return 0xe5900000 | rn | rd | extract32(h2, 0, 12);
+    case 0xf8c0:                            /* STR (immediate), T3 */
+        return 0xe5800000 | rn | rd | extract32(h2, 0, 12);
+    case 0xfbe0:                            /* UMAAL */
+        if ((h2 & 0x00f0) != 0x0060) {
+            return 0;
+        }
+        return 0xe0400090 | extract32(h2, 8, 4) << 16 | rd |
+               extract32(h2, 0, 4) << 8 | rn >> 16;
+    case 0xf100:                            /* ADD (immediate), T3 */
+    case 0xf1b0:                            /* SUBS (immediate), T3 */
+        if (h2 & 0xf000) {
+            return 0;
+        }
+        return (h1 & 0x0080 ? 0xe2500000 : 0xe2800000) | rn |
+               extract32(h2, 8, 4) << 12 | extract32(h2, 0, 8);
+    }
+    return 0;
+}
+
 /*
  * Look for the inner loop of a Montgomery multiplication with UMAAL that does
  * two rows of both products at once, and tell TCG about it.
@@ -1386,32 +1433,53 @@ static uint32_t arm_ldl_code(CPUARMState *env, DisasContextBase *s,
 static void gen_mul_rows(DisasContext *s)
 {
     /* Register fields are 0 here, and checked below. */
-    static const uint32_t code[25] = {
+    static const uint32_t code[24] = {
         0xe5900008, 0xe5900008, 0xe0400090, 0xe5900008, 0xe0400090,
         0xe5900004, 0xe0400090, 0xe5900004, 0xe0400090, 0xe5800000,
         0xe590000c, 0xe590000c, 0xe0400090, 0xe590000c, 0xe0400090,
         0xe5900008, 0xe0400090, 0xe5900008, 0xe0400090, 0xe5800004,
-        0xe2800008, 0xe2800008, 0xe2800008, 0xe2500002, 0x1affffe6,
+        0xe2800008, 0xe2800008, 0xe2800008, 0xe2500002,
     };
     CPUARMState *env = cpu_env(tcg_ctx->cpu);
-    uint32_t w[25], pc = s->base.pc_first, seen = 0;
+    uint32_t w[24], pc = s->base.pc_first, seen = 0;
     int t, p[2], c[4], m[4], n, x, y;
     TCGMulRows rows = { .ofs = { 8, 8, 4, 4 } };
 
-    if (s->thumb || s->be_data != MO_LE || s->align_mem ||
-        s->pc_curr != pc + 24 * 4 || s->base.num_insns != 25) {
+    if (s->be_data != MO_LE || s->align_mem || s->base.num_insns != 25) {
         return;
     }
-    for (int i = 0; i < 25; i++) {
-        uint32_t regs = i == 24 ? 0 : 0x000ff000;
+    for (int i = 0; i < 24; i++) {
+        uint32_t regs = 0x000ff000;
 
         if ((code[i] & 0x0fc000f0) == 0x00400090) {
             regs = 0x000fff0f;
         }
-        w[i] = arm_ldl_code(env, &s->base, pc + i * 4, s->sctlr_b);
+        if (s->thumb) {
+            w[i] = mul_rows_t32_insn(env, s, &pc);
+        } else {
+            w[i] = arm_ldl_code(env, &s->base, pc, s->sctlr_b);
+            pc += 4;
+        }
         if ((w[i] & ~regs) != code[i]) {
             return;
         }
+    }
+    /* Then BNE, whose target is the start of the TB. */
+    if (s->pc_curr != pc) {
+        return;
+    }
+    if (s->thumb) {
+        uint32_t h = arm_lduw_code(env, &s->base, pc, s->sctlr_b);
+
+        /* BNE, T1 or T3 */
+        if ((h & 0xff00) != 0xd100 &&
+            ((h & 0xfbc0) != 0xf040 ||
+             (arm_lduw_code(env, &s->base, pc + 2,
+                            s->sctlr_b) & 0xd000) != 0x8000)) {
+            return;
+        }
+    } else if (arm_ldl_code(env, &s->base, pc, s->sctlr_b) >> 24 != 0x1a) {
+        return;
     }
 
     t = extract32(w[0], 16, 4);
