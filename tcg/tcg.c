@@ -4565,6 +4565,11 @@ static void loop_cmp_pass(TCGContext *s, TCGOp *head, TCGOp *back,
  * are saved when the loop ends by the conditional branch directly before
  * loop_back, or by a request to exit, on separate paths.
  *
+ * A register that each iteration writes before it reads it must be there until
+ * then, as an access that faults before that needs the value from the previous
+ * iteration.  If that is not for long, it may take one of the registers that
+ * are otherwise left for temporaries.
+ *
  * An op that needs the globals in env gets them from the last op that wrote
  * them.  If that may be in the previous iteration, then store the global in
  * each iteration as before, but still do not load it.
@@ -4573,9 +4578,11 @@ static void loop_pass(TCGContext *s)
 {
     s->gen_tb->loops = false;
 #ifdef TCG_TARGET_HAS_loop_tb
+    enum { MAX_BRIEF = 2 };
     TCGOp *back = s->loop_op, *op, *next, *head;
-    bool *first, *written, *stale, needs_env = false;
-    int nb = 0, max;
+    bool *first, *written, *stale, *constant, needs_env = false;
+    int nb = 0, max, pos = 0;
+    int *start, *end;
 
     s->nb_loop_regs = 0;
     s->loop_exit = NULL;
@@ -4600,10 +4607,13 @@ static void loop_pass(TCGContext *s)
         goto fail;
     }
 
-    first = tcg_malloc(3 * s->nb_globals * sizeof(bool));
-    memset(first, 0, 3 * s->nb_globals * sizeof(bool));
+    first = tcg_malloc(4 * s->nb_globals * sizeof(bool));
+    memset(first, 0, 4 * s->nb_globals * sizeof(bool));
     written = first + s->nb_globals;
     stale = written + s->nb_globals;
+    constant = stale + s->nb_globals;
+    start = tcg_malloc(2 * s->nb_globals * sizeof(int));
+    end = start + s->nb_globals;
 
     for (op = head; op != back; op = QTAILQ_NEXT(op, link)) {
         const TCGOpDef *def;
@@ -4644,8 +4654,15 @@ static void loop_pass(TCGContext *s)
             if (idx < s->nb_globals && !written[idx]) {
                 written[idx] = true;
                 stale[idx] = needs_env;
+                start[idx] = pos;
+            }
+            if (idx < s->nb_globals) {
+                end[idx] = pos;
+                constant[idx] = op->opc == INDEX_op_mov &&
+                    arg_temp(op->args[1])->kind == TEMP_CONST;
             }
         }
+        pos++;
     }
 
     loop_cmp_pass(s, head, back, first, written, needs_env);
@@ -4653,14 +4670,24 @@ static void loop_pass(TCGContext *s)
     max = ctpop64(tcg_target_available_regs[TCG_TYPE_I64] &
                   ~s->reserved_regs) - TCG_TARGET_LOOP_SCRATCH_REGS -
           (s->loop_turn_cmp != 0);
-    for (int pass = 0; pass < 3; pass++) {
-        for (int i = 0; i < s->nb_globals && nb < max; i++) {
+    for (int pass = 0; pass < 4; pass++) {
+        int lim = max + (pass == 1 ? MAX_BRIEF : 0);
+
+        for (int i = 0; i < s->nb_globals && nb < lim; i++) {
             TCGTemp *ts = &s->temps[i];
-            /* What would be loaded and stored, then loaded, then stored. */
-            int want = first[i] ? (written[i] ? 0 : 1) : (written[i] ? 2 : 3);
+            /*
+             * What would be loaded and stored, then what would be stored and
+             * takes a register for a small part of the loop only, then what
+             * would be loaded, then what would be stored.
+             */
+            int want = first[i] ? (written[i] ? 0 : 2) : (written[i] ? 3 : 4);
+            if (want == 3 && !constant[i] &&
+                start[i] + pos - end[i] < pos / 3) {
+                want = 1;
+            }
 
             if (want == pass && ts->kind == TEMP_GLOBAL &&
-                ts->type <= TCG_TYPE_I64 && !(want == 2 && stale[i])) {
+                ts->type <= TCG_TYPE_I64 && !(!first[i] && stale[i])) {
                 s->loop_regs[nb].ts = ts;
                 s->loop_regs[nb].dirty = written[i] && !stale[i];
                 nb++;
