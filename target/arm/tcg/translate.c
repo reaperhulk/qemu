@@ -3036,22 +3036,43 @@ static bool trans_MLS(DisasContext *s, arg_MLS *a)
     return true;
 }
 
+/* Return the 64-bit product of two registers. */
+static TCGv_i64 gen_mull(DisasContext *s, int rn, int rm, bool uns)
+{
+    TCGv_i32 t = load_reg(s, rn);
+    TCGv_i64 r0 = tcg_temp_new_i64();
+    TCGv_i64 r1 = tcg_temp_new_i64();
+
+    if (uns) {
+        tcg_gen_extu_i32_i64(r0, t);
+        load_reg_var(s, t, rm);
+        tcg_gen_extu_i32_i64(r1, t);
+    } else {
+        tcg_gen_ext_i32_i64(r0, t);
+        load_reg_var(s, t, rm);
+        tcg_gen_ext_i32_i64(r1, t);
+    }
+    tcg_gen_mul_i64(r0, r0, r1);
+    return r0;
+}
+
 static bool op_mlal(DisasContext *s, arg_s_rrrr *a, bool uns, bool add)
 {
-    TCGv_i32 t0, t1, t2, t3;
+    TCGv_i32 t0, t1;
+    TCGv_i64 r;
 
-    t0 = load_reg(s, a->rm);
-    t1 = load_reg(s, a->rn);
-    if (uns) {
-        tcg_gen_mulu2_i32(t0, t1, t0, t1);
-    } else {
-        tcg_gen_muls2_i32(t0, t1, t0, t1);
-    }
+    r = gen_mull(s, a->rn, a->rm, uns);
+    t0 = tcg_temp_new_i32();
+    t1 = tcg_temp_new_i32();
     if (add) {
-        t2 = load_reg(s, a->ra);
-        t3 = load_reg(s, a->rd);
-        tcg_gen_add2_i32(t0, t1, t0, t1, t2, t3);
+        TCGv_i64 acc = tcg_temp_new_i64();
+
+        load_reg_var(s, t0, a->ra);
+        load_reg_var(s, t1, a->rd);
+        tcg_gen_concat_i32_i64(acc, t0, t1);
+        tcg_gen_add_i64(r, r, acc);
     }
+    tcg_gen_extr_i64_i32(t0, t1, r);
     if (a->s) {
         gen_logicq_cc(t0, t1);
     }
@@ -3082,7 +3103,8 @@ static bool trans_SMLAL(DisasContext *s, arg_SMLAL *a)
 
 static bool trans_UMAAL(DisasContext *s, arg_UMAAL *a)
 {
-    TCGv_i32 t0, t1, t2, zero;
+    TCGv_i32 t0, t1;
+    TCGv_i64 r, acc;
 
     if (s->thumb
         ? !arm_dc_feature(s, ARM_FEATURE_THUMB_DSP)
@@ -3090,14 +3112,15 @@ static bool trans_UMAAL(DisasContext *s, arg_UMAAL *a)
         return false;
     }
 
-    t0 = load_reg(s, a->rm);
-    t1 = load_reg(s, a->rn);
-    tcg_gen_mulu2_i32(t0, t1, t0, t1);
-    zero = tcg_constant_i32(0);
-    t2 = load_reg(s, a->ra);
-    tcg_gen_add2_i32(t0, t1, t0, t1, t2, zero);
-    t2 = load_reg(s, a->rd);
-    tcg_gen_add2_i32(t0, t1, t0, t1, t2, zero);
+    /* The sum cannot overflow 64 bits. */
+    r = gen_mull(s, a->rn, a->rm, true);
+    acc = tcg_temp_new_i64();
+    t0 = load_reg(s, a->ra);
+    tcg_gen_extu_i32_i64(acc, t0);
+    tcg_gen_add_i64(r, r, acc);
+    t1 = tcg_temp_new_i32();
+    tcg_gen_extr_i64_i32(t0, t1, r);
+    tcg_gen_add2_i32(t0, t1, t0, t1, load_reg(s, a->rd), tcg_constant_i32(0));
     store_reg(s, a->ra, t0);
     store_reg(s, a->rd, t1);
     return true;
