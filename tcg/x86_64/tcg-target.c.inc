@@ -2761,15 +2761,43 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
     set_jmp_reset_offset(s, which);
 }
 
+/* ch:x = RDX * @m + x + ci, all of 64 bits, where m is in memory. */
+static void tcg_out_mul_row(TCGContext *s, TCGReg ch, TCGReg x, TCGReg ci,
+                            TCGReg lo, TCGReg base, TCGReg index, int ofs)
+{
+    tcg_out_vex_modrm_sib_offset(s, OPC_MULX + P_REXW, ch, lo,
+                                 base, index, 0, ofs);
+    tgen_arithr(s, ARITH_ADD + P_REXW, x, lo);
+    tgen_arithi(s, ARITH_ADC + P_REXW, ch, 0, true);
+    if (ci != TCG_REG_NONE) {
+        tgen_arithr(s, ARITH_ADD + P_REXW, x, ci);
+        tgen_arithi(s, ARITH_ADC + P_REXW, ch, 0, true);
+    }
+}
+
 /*
- * See TCGMulRows.  Both values of j are done at once, with 64-bit words, as
- * c[i] depends only on its own chain.  This needs all loads before the store
- * of the same iteration, which is right if t does not overlap p[].
+ * See TCGMulRows.  Write P and Q for p[0] and p[1], B for 2**32, and all
+ * words of 64 bits.  The rows of P can be added to t at once, as they are
+ *     P[2 + j] * m[0] + P[1 + j] * m[2]
+ * for word j: P[2 + j] is multiplied by m[0] there and by m[2] one word
+ * later, so by m[0] + m[2] * B in all.  Only P[1] * m[2] is left over, for
+ * the first word.  It fits in a carry of 64 bits with c[0] and c[2].  The
+ * same is done for Q, m[1] and m[3].
  *
- * All globals are in env, and all registers are free.  It takes them all, so
- * what changes less often is in memory.  The new c[i] do not replace the old
- * ones before the last access, so that at @resume the state is that of the
- * start of an iteration.
+ * This gives the right t, but not the four carries.  These are the high
+ * halves of sums whose top words are still in memory at the end, as t is
+ * stored 8 bytes below where it is loaded.  Add these up as the rows would
+ * do, but without what is carried into the top words, less than 4 * B.  The
+ * high halves are right unless that amount could make a low half overflow.
+ * If so, do all again by rows, for which the carries that the loop started
+ * with and the t that it loaded are needed, and the latter is what it has
+ * stored minus all that was added.
+ *
+ * All globals are in env until the end, and all registers are free.  All
+ * loads of an iteration come before its store, which is right if t does not
+ * overlap p[], and @i changes after that, so that at @resume it tells how
+ * many iterations are complete.  This does not look for a request to exit,
+ * as it ends soon enough.
  *
  * The last iteration is left to the ordinary loop.  The guest then writes the
  * word after it, so doing it here makes the next row load two words that were
@@ -2777,95 +2805,139 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
  */
 static void tcg_out_mul_rows(TCGContext *s, const TCGMulRows *r)
 {
-    static const TCGReg c[4] = {
-        TCG_REG_RDI, TCG_REG_R8, TCG_REG_R9, TCG_REG_R10
+    static const TCGReg h[4] = {
+        TCG_REG_R8, TCG_REG_R9, TCG_REG_R10, TCG_REG_R11
     };
-    static const TCGReg hi[4] = {
-        TCG_REG_R11, TCG_REG_R12, TCG_REG_R13, TCG_REG_R14
-    };
+    static const TCGReg m[2] = { TCG_REG_R12, TCG_REG_R13 };
     static const TCGReg p[2] = { TCG_REG_RBX, TCG_REG_RSI };
+    const TCGReg *k = h;
     const TCGReg t = TCG_REG_RAX, x = TCG_REG_R15, lo = TCG_REG_RCX;
-    const TCGReg y = TCG_REG_RDX, n = TCG_REG_RCX;
+    const TCGReg y = TCG_REG_RDX, n = TCG_REG_RCX, i = TCG_REG_RDI;
+    const TCGReg tmp = TCG_REG_R14, none = TCG_REG_NONE;
     const TCGReg env = TCG_AREG0, sp = TCG_REG_CALL_STACK;
     /* In the space for arguments of calls: */
-    enum { SP_X = 0, SP_Y = 8, SP_M3 = 16, SP_END = 24 };
-    TCGLabel *skip, *loop, *resume;
+    enum { SP_I = 0, SP_END = 8 };
+    TCGLabel *skip, *loop, *resume, *redo, *again, *done;
     TranslationBlock *tb = s->gen_tb;
     const void *start = tcg_splitwx_to_rx(s->code_buf);
 
     if (tcg_use_softmmu || guest_base || !(cpuinfo & CPUINFO_BMI2)) {
         return;
     }
+    tcg_debug_assert(r->ofs[0] == 8 && r->ofs[1] == 8 &&
+                     r->ofs[2] == 4 && r->ofs[3] == 4);
     skip = gen_new_label();
     loop = gen_new_label();
     resume = gen_new_label();
+    redo = gen_new_label();
+    again = gen_new_label();
+    done = gen_new_label();
 
-    /* 4 <= n < 4096, and even */
+    /* 8 <= n < 4096, and even */
     tcg_out_ld(s, TCG_TYPE_I32, n, env, r->n->mem_offset);
-    tcg_out_modrm_offset(s, OPC_LEA, x, n, -4);
-    tgen_arithi(s, ARITH_CMP, x, 4092, false);
+    tcg_out_modrm_offset(s, OPC_LEA, x, n, -8);
+    tgen_arithi(s, ARITH_CMP, x, 4088, false);
     tcg_out_jxx(s, JCC_JAE, skip, false);
     tcg_out_brcond(s, false, TCG_COND_TSTNE, n, 1, true, skip, false);
     /* No overlap of t[0 ... n - 1] and p[i][0 ... n + 3]. */
     tcg_out_ld(s, TCG_TYPE_I32, t, env, r->t->mem_offset);
-    tcg_out_modrm_sib_offset(s, OPC_LEA, x, TCG_REG_NONE, n, 3, 16);
-    for (int i = 0; i < 2; i++) {
-        tcg_out_ld(s, TCG_TYPE_I32, p[i], env, r->p[i]->mem_offset);
+    tcg_out_modrm_sib_offset(s, OPC_LEA, x, none, n, 3, 16);
+    for (int j = 0; j < 2; j++) {
+        tcg_out_ld(s, TCG_TYPE_I32, p[j], env, r->p[j]->mem_offset);
         tcg_out_mov(s, TCG_TYPE_I32, y, t);
-        tgen_arithr(s, ARITH_SUB, y, p[i]);
+        tgen_arithr(s, ARITH_SUB, y, p[j]);
         tcg_out_modrm_sib_offset(s, OPC_LEA, y, y, n, 2, 0);
         tgen_arithr(s, ARITH_CMP, y, x);
         tcg_out_jxx(s, JCC_JB, skip, false);
     }
-    tcg_out_modrm_sib_offset(s, OPC_LEA, y, t, n, 2, -8);
-    tcg_out_st(s, TCG_TYPE_I32, y, sp, SP_END);
-    tcg_out_ld(s, TCG_TYPE_I32, y, env, r->m[3]->mem_offset);
-    tcg_out_st(s, TCG_TYPE_I64, y, sp, SP_M3);
-    for (int i = 0; i < 4; i++) {
-        tcg_out_ld(s, TCG_TYPE_I32, c[i], env, r->c[i]->mem_offset);
+    /* Let i count up to 0, with the pointers at the end. */
+    tcg_out_modrm_sib_offset(s, OPC_LEA, i, none, n, 2, -8);
+    tgen_arithr(s, ARITH_ADD + P_REXW, t, i);
+    tgen_arithr(s, ARITH_ADD + P_REXW, p[0], i);
+    tgen_arithr(s, ARITH_ADD + P_REXW, p[1], i);
+    tcg_out_modrm(s, OPC_GRP3_Ev + P_REXW, EXT3_NEG, i);
+    tcg_out_st(s, TCG_TYPE_I64, i, sp, SP_I);
+    for (int j = 0; j < 2; j++) {
+        tcg_out_ld(s, TCG_TYPE_I32, m[j], env, r->m[2 + j]->mem_offset);
+        tcg_out_mov(s, TCG_TYPE_I32, k[j], m[j]);
+        tcg_out_shifti(s, SHIFT_SHL + P_REXW, m[j], 32);
+        tcg_out_ld(s, TCG_TYPE_I32, lo, env, r->m[j]->mem_offset);
+        tgen_arithr(s, ARITH_OR + P_REXW, m[j], lo);
     }
 
-    tcg_out_label(s, loop);
     tb->fast_start = tcg_splitwx_to_rx(s->code_ptr) - start;
-    tcg_out_ld(s, TCG_TYPE_I64, x, t, 8);
-    for (int i = 0; i < 4; i++) {
-        if (i < 3) {
-            tcg_out_ld(s, TCG_TYPE_I32, y, env, r->m[i]->mem_offset);
-            tcg_out_vex_modrm_offset(s, OPC_MULX + P_REXW, hi[i], lo,
-                                     p[i & 1], r->ofs[i]);
-        } else {
-            tcg_out_ld(s, TCG_TYPE_I64, y, p[i & 1], r->ofs[i]);
-            tcg_out_vex_modrm_offset(s, OPC_MULX + P_REXW, hi[i], lo,
-                                     sp, SP_M3);
+    for (int j = 0; j < 2; j++) {
+        tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv, lo, p[j], i, 0, 4);
+        tcg_out_modrm(s, OPC_IMUL_GvEv + P_REXW, k[j], lo);
+        for (int c = j; c < 4; c += 2) {
+            tcg_out_ld(s, TCG_TYPE_I32, lo, env, r->c[c]->mem_offset);
+            tgen_arithr(s, ARITH_ADD + P_REXW, k[j], lo);
         }
-        tgen_arithr(s, ARITH_ADD + P_REXW, x, lo);
-        tgen_arithi(s, ARITH_ADC + P_REXW, hi[i], 0, true);
-        tgen_arithr(s, ARITH_ADD + P_REXW, x, c[i]);
-        tgen_arithi(s, ARITH_ADC + P_REXW, hi[i], 0, true);
     }
-    tcg_out_st(s, TCG_TYPE_I64, x, t, 0);
+    tcg_out_label(s, loop);
+    tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv + P_REXW, x, t, i, 0, 8);
+    for (int j = 0; j < 2; j++) {
+        tcg_out_mov(s, TCG_TYPE_I64, y, m[j]);
+        tcg_out_mul_row(s, tmp, x, k[j], lo, p[j], i, 8);
+        tcg_out_mov(s, TCG_TYPE_I64, k[j], tmp);
+    }
+    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv + P_REXW, x, t, i, 0, 0);
     tb->fast_end = tcg_splitwx_to_rx(s->code_ptr) - start;
-
-    tcg_out_st(s, TCG_TYPE_I64, x, sp, SP_X);
-    tcg_out_st(s, TCG_TYPE_I64, y, sp, SP_Y);
-    for (int i = 0; i < 4; i++) {
-        tcg_out_mov(s, TCG_TYPE_I32, c[i], hi[i]);
-    }
-    tgen_arithi(s, ARITH_ADD, t, 8, false);
-    tgen_arithi(s, ARITH_ADD, p[0], 8, false);
-    tgen_arithi(s, ARITH_ADD, p[1], 8, false);
-    tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, env,
-                         offsetof(CPUState, neg.icount_decr.u32) -
-                         sizeof(CPUState));
-    tcg_out8(s, 0);
-    tcg_out_jxx(s, JCC_JL, resume, false);
-    tcg_out_modrm_offset(s, OPC_CMP_GvEv, t, sp, SP_END);
+    tgen_arithi(s, ARITH_ADD + P_REXW, i, 8, true);
     tcg_out_jxx(s, JCC_JNE, loop, false);
 
     tcg_out_label(s, resume);
     tb->fast_resume = tcg_splitwx_to_rx(s->code_ptr) - start;
-    tcg_out_modrm_offset(s, OPC_CMP_GvEv, t, env, r->t->mem_offset);
+    tcg_out_modrm_offset(s, OPC_CMP_GvEv + P_REXW, i, sp, SP_I);
     tcg_out_jxx(s, JCC_JE, skip, false);
+    tgen_arithr(s, ARITH_ADD + P_REXW, t, i);
+    tgen_arithr(s, ARITH_ADD + P_REXW, p[0], i);
+    tgen_arithr(s, ARITH_ADD + P_REXW, p[1], i);
+
+    /* The carries, from the top words. */
+    tcg_out_ld(s, TCG_TYPE_I64, x, t, 0);
+    tcg_out_movi(s, TCG_TYPE_I64, tmp, 4ull << 32);
+    for (int j = 0; j < 4; j++) {
+        tcg_out_ld(s, TCG_TYPE_I32, y, env, r->m[j]->mem_offset);
+        tcg_out_mul_row(s, h[j], x, none, lo, p[j & 1], none, r->ofs[j] - 8);
+        /* Is x >= 2**64 - 4 * B? */
+        tcg_out_mov(s, TCG_TYPE_I64, lo, x);
+        tgen_arithr(s, ARITH_ADD + P_REXW, lo, tmp);
+        tcg_out_jxx(s, JCC_JB, redo, false);
+    }
+    tcg_out_jxx(s, -1, done, false);
+
+    /* Go back to the start, and do all by rows. */
+    tcg_out_label(s, redo);
+    tcg_out_st(s, TCG_TYPE_I32, t, sp, SP_END);
+    tcg_out_ld(s, TCG_TYPE_I32, t, env, r->t->mem_offset);
+    for (int j = 0; j < 2; j++) {
+        tcg_out_ld(s, TCG_TYPE_I32, p[j], env, r->p[j]->mem_offset);
+    }
+    for (int j = 0; j < 4; j++) {
+        tcg_out_ld(s, TCG_TYPE_I32, h[j], env, r->c[j]->mem_offset);
+    }
+    tcg_out_label(s, again);
+    tcg_out_ld(s, TCG_TYPE_I64, x, t, 0);
+    for (int j = 0; j < 4; j++) {
+        tcg_out_ld(s, TCG_TYPE_I32, lo, env, r->m[j]->mem_offset);
+        tcg_out_modrm_offset(s, OPC_IMUL_GvEv + P_REXW, lo,
+                             p[j & 1], r->ofs[j]);
+        tgen_arithr(s, ARITH_SUB + P_REXW, x, lo);
+        tgen_arithr(s, ARITH_SUB + P_REXW, x, h[j]);
+    }
+    for (int j = 0; j < 4; j++) {
+        tcg_out_ld(s, TCG_TYPE_I32, y, env, r->m[j]->mem_offset);
+        tcg_out_mul_row(s, tmp, x, h[j], lo, p[j & 1], none, r->ofs[j]);
+        tcg_out_mov(s, TCG_TYPE_I64, h[j], tmp);
+    }
+    tgen_arithi(s, ARITH_ADD + P_REXW, t, 8, false);
+    tgen_arithi(s, ARITH_ADD + P_REXW, p[0], 8, false);
+    tgen_arithi(s, ARITH_ADD + P_REXW, p[1], 8, false);
+    tcg_out_modrm_offset(s, OPC_CMP_GvEv, t, sp, SP_END);
+    tcg_out_jxx(s, JCC_JNE, again, false);
+
+    tcg_out_label(s, done);
     /* n -= (t - old t) / 4 */
     tcg_out_ld(s, TCG_TYPE_I32, n, env, r->t->mem_offset);
     tgen_arithr(s, ARITH_SUB, n, t);
@@ -2880,12 +2952,13 @@ static void tcg_out_mul_rows(TCGContext *s, const TCGMulRows *r)
     tcg_out_st(s, TCG_TYPE_I32, t, env, r->t->mem_offset);
     tcg_out_st(s, TCG_TYPE_I32, p[0], env, r->p[0]->mem_offset);
     tcg_out_st(s, TCG_TYPE_I32, p[1], env, r->p[1]->mem_offset);
-    for (int i = 0; i < 4; i++) {
-        tcg_out_st(s, TCG_TYPE_I32, c[i], env, r->c[i]->mem_offset);
+    for (int j = 0; j < 4; j++) {
+        tcg_out_st(s, TCG_TYPE_I32, h[j], env, r->c[j]->mem_offset);
     }
-    tcg_out_ld(s, TCG_TYPE_I32, x, sp, SP_X + 4);
+    /* The last words stored and loaded. */
+    tcg_out_ld(s, TCG_TYPE_I32, x, t, -4);
     tcg_out_st(s, TCG_TYPE_I32, x, env, r->x->mem_offset);
-    tcg_out_ld(s, TCG_TYPE_I32, y, sp, SP_Y + 4);
+    tcg_out_ld(s, TCG_TYPE_I32, y, p[1], 0);
     tcg_out_st(s, TCG_TYPE_I32, y, env, r->y->mem_offset);
     tcg_out_label(s, skip);
 }
