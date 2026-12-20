@@ -3153,15 +3153,20 @@ static bool trans_UMAAL(DisasContext *s, arg_UMAAL *a)
         return false;
     }
 
-    /* The sum cannot overflow 64 bits. */
+    /*
+     * The sum cannot overflow 64 bits.  Add RdLo first: in rows of products it
+     * comes from the insn before, and hosts with a multiply-add insn need that
+     * operand last.
+     */
     r = gen_mull(s, a->rn, a->rm, true);
     acc = tcg_temp_new_i64();
     t0 = load_reg(s, a->ra);
     tcg_gen_extu_i32_i64(acc, t0);
     tcg_gen_add_i64(r, r, acc);
-    t1 = tcg_temp_new_i32();
+    t1 = load_reg(s, a->rd);
+    tcg_gen_extu_i32_i64(acc, t1);
+    tcg_gen_add_i64(r, r, acc);
     tcg_gen_extr_i64_i32(t0, t1, r);
-    tcg_gen_add2_i32(t0, t1, t0, t1, load_reg(s, a->rd), tcg_constant_i32(0));
     store_reg(s, a->ra, t0);
     store_reg(s, a->rd, t1);
     return true;
