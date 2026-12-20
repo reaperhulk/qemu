@@ -4282,6 +4282,22 @@ static void fold_inputs_pass(TCGContext *s)
             }
         }
 #endif
+#ifdef TCG_TARGET_I32_ZERO_EXTENDED
+        /* These read only the low half of a register if the type is I32. */
+        if (type == TCG_TYPE_I32 &&
+            (op->opc == INDEX_op_addco || op->opc == INDEX_op_addcio ||
+             op->opc == INDEX_op_addci || op->opc == INDEX_op_mul ||
+             tcg_target_alu_sh_ok(op->opc))) {
+            for (int i = 1; i <= 2; i++) {
+                FoldInfo *fi = &info[temp_idx(arg_temp(op->args[i]))];
+
+                if (fi->src && fi->opc == INDEX_op_extrl_i64_i32 &&
+                    info[temp_idx(fi->src)].gen == fi->src_gen) {
+                    op->args[i] = temp_arg(fi->src);
+                }
+            }
+        }
+#endif
 #ifdef TCG_TARGET_HAS_alu_sh
         if (tcg_target_alu_sh_ok(op->opc)) {
             for (int i = 2; i > 0; i--) {
@@ -4344,8 +4360,9 @@ static void fold_inputs_pass(TCGContext *s)
         /* What is known about the output? */
         switch (op->opc) {
         case INDEX_op_extu_i32_i64:
+        case INDEX_op_extrl_i64_i32:
             src = arg_temp(op->args[1]);
-            src_opc = INDEX_op_extu_i32_i64;
+            src_opc = op->opc;
             break;
         case INDEX_op_mov:
             src = arg_temp(op->args[1]);
