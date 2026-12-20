@@ -101,6 +101,9 @@ struct TranslationBlock {
 
     struct tb_tc tc;
 
+    /* What encode_search() wrote; away from the code, see tb_gen_code(). */
+    const uint8_t *search_data;
+
     /*
      * Track tb_page_addr_t intervals that intersect this TB.
      * For user-only, the virtual addresses are always contiguous,

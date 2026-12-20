@@ -164,7 +164,7 @@ void cpu_restore_lazy_globals(CPUState *cpu, uintptr_t host_pc,
     }
 
     /* Skip the insn_start table.  */
-    p = tb->tc.ptr + tb->tc.size;
+    p = tb->search_data;
     for (int i = 0; i < tb->icount * (INSN_START_WORDS + 1); i++) {
         decode_sleb128(&p);
     }
@@ -178,7 +178,7 @@ static int cpu_unwind_data_from_tb(TranslationBlock *tb, uintptr_t host_pc,
                                    uint64_t *data)
 {
     uintptr_t iter_pc = (uintptr_t)tb->tc.ptr;
-    const uint8_t *p = tb->tc.ptr + tb->tc.size;
+    const uint8_t *p = tb->search_data;
     int i, j, num_insns = tb->icount;
 
     host_pc -= GETPC_ADJ;
@@ -305,6 +305,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     TranslationBlock *tb, *existing_tb;
     tb_page_addr_t phys_pc, phys_p2;
     tcg_insn_unit *gen_code_buf;
+    void *highwater;
     int gen_code_size, search_size, max_insns;
     int64_t ti;
     void *host_pc;
@@ -437,6 +438,15 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     tb->tc.size = gen_code_size;
 
     /*
+     * Move the search data away, so that the code of the next TB follows
+     * this one.  Gaps would make TBs compete for the same sets of the host's
+     * instruction caches while others stay empty.
+     */
+    highwater = tcg_ctx->code_gen_highwater;
+    tb->search_data = tcg_region_move_to_end(tcg_ctx, (void *)gen_code_buf +
+                                             gen_code_size, search_size);
+
+    /*
      * For CF_PCREL, attribute all executions of the generated code
      * to its first mapping.
      */
@@ -516,8 +526,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     }
 
     qatomic_set(&tcg_ctx->code_gen_ptr, (void *)
-        ROUND_UP((uintptr_t)gen_code_buf + gen_code_size + search_size,
-                 CODE_GEN_ALIGN));
+        ROUND_UP((uintptr_t)gen_code_buf + gen_code_size, CODE_GEN_ALIGN));
 
     /* init jump list */
     qemu_spin_init(&tb->jmp_lock);
@@ -570,10 +579,13 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
     /* if the TB already exists, discard what we just translated */
     if (unlikely(existing_tb != tb)) {
-        uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
-
-        orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
-        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)orig_aligned);
+        /*
+         * If @tb is at the end of the region, it stays there unused until
+         * the next flush.
+         */
+        qatomic_set(&tcg_ctx->code_gen_ptr,
+                    MIN((void *)tb, (void *)gen_code_buf));
+        qatomic_set(&tcg_ctx->code_gen_highwater, highwater);
         tcg_tb_remove(tb);
         return existing_tb;
     }

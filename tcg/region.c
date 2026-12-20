@@ -345,6 +345,17 @@ static void tcg_region_bounds(size_t curr_region, void **pstart, void **pend)
     *pend = end;
 }
 
+void *tcg_region_move_to_end(TCGContext *s, const void *data, size_t size)
+{
+    /* The free space goes on for TCG_HIGHWATER bytes after the threshold. */
+    void *to = s->code_gen_highwater + TCG_HIGHWATER - size;
+
+    g_assert(data <= to);
+    memmove(to, data, size);
+    qatomic_set(&s->code_gen_highwater, s->code_gen_highwater - size);
+    return to;
+}
+
 static void tcg_region_assign(TCGContext *s, size_t curr_region)
 {
     void *start, *end;
@@ -903,6 +914,11 @@ size_t tcg_code_size(void)
         size_t size;
 
         size = qatomic_read(&s->code_gen_ptr) - s->code_gen_buffer;
+        if (s->code_gen_buffer) {
+            /* Plus what tcg_region_move_to_end() has moved. */
+            size += s->code_gen_buffer + s->code_gen_buffer_size -
+                    TCG_HIGHWATER - qatomic_read(&s->code_gen_highwater);
+        }
         g_assert(size <= s->code_gen_buffer_size);
         total += size;
     }

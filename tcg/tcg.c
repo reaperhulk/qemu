@@ -1893,25 +1893,36 @@ void tcg_init(size_t tb_size, int splitwx, unsigned max_threads)
 }
 
 /*
- * Allocate TBs right before their corresponding translated code, making
- * sure that TBs and code are on different cache lines.
+ * Allocate TBs at the end of the region, like their search data, so that the
+ * code of one TB follows that of another.  If the host needs a TB to be near
+ * its code, allocate it right before that, making sure that TBs and code are
+ * on different cache lines.
  */
 TranslationBlock *tcg_tb_alloc(TCGContext *s)
 {
     uintptr_t align = qemu_icache_linesize;
     TranslationBlock *tb;
-    void *next;
+    void *next, *highwater;
 
     while (1) {
         tb = (void *)ROUND_UP((uintptr_t)s->code_gen_ptr, align);
+        highwater = s->code_gen_highwater;
 
         /*
          * Note that code_gen_ptr can be NULL after vCPU hotplug.
          * See tcg_region_thread_initial_alloc.
          */
         if (tb) {
-            next = (void *)ROUND_UP((uintptr_t)(tb + 1), align);
-            if (next <= s->code_gen_highwater) {
+            if (TCG_TARGET_HAS_far_tb) {
+                next = tb;
+                tb = highwater + TCG_HIGHWATER - sizeof(*tb);
+                tb = (void *)ROUND_DOWN((uintptr_t)tb, align);
+                highwater = (void *)tb - TCG_HIGHWATER;
+            } else {
+                next = (void *)ROUND_UP((uintptr_t)(tb + 1), align);
+            }
+            if (next <= highwater) {
+                qatomic_set(&s->code_gen_highwater, highwater);
                 qatomic_set(&s->code_gen_ptr, next);
                 return tb;
             }
