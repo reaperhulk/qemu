@@ -4231,6 +4231,7 @@ static void fold_inputs_pass(TCGContext *s)
         case INDEX_op_extrh_i64_i32:
         case INDEX_op_st:
         case INDEX_op_qemu_st:
+        case INDEX_op_qemu_cmpxchg: /* the address */
             nb_zext = 1;
             break;
         default:
@@ -4238,7 +4239,7 @@ static void fold_inputs_pass(TCGContext *s)
         }
 
 #ifdef TCG_TARGET_I32_ZERO_EXTENDED
-        if (type == TCG_TYPE_I64) {
+        if (type == TCG_TYPE_I64 || op->opc == INDEX_op_qemu_cmpxchg) {
             for (int i = nb_o; i < nb_o + nb_zext; i++) {
                 FoldInfo *fi = &info[temp_idx(arg_temp(op->args[i]))];
 

@@ -435,6 +435,8 @@ typedef enum {
     Ildlit_LDR_v128  = 0x9c000000,
 
     /* Load/store exclusive. */
+    Icas_CASAL       = 0x88e0fc00,
+
     Istxp_LDXP       = 0xc8600000,
     Istxp_STXP       = 0xc8200000,
 
@@ -698,6 +700,12 @@ static void tcg_out_insn_stxp(TCGContext *s, AArch64Insn insn, TCGReg rs,
                               TCGReg rt, TCGReg rt2, TCGReg rn)
 {
     tcg_out32(s, insn | rs << 16 | rt2 << 10 | rn << 5 | rt);
+}
+
+static void tcg_out_insn_cas(TCGContext *s, AArch64Insn insn, TCGType ext,
+                             TCGReg rs, TCGReg rt, TCGReg rn)
+{
+    tcg_out32(s, insn | ext << 30 | rs << 16 | rn << 5 | rt);
 }
 
 static void tcg_out_insn_cbz(TCGContext *s, AArch64Insn insn, TCGType ext,
@@ -1972,6 +1980,47 @@ static void tgen_qemu_st(TCGContext *s, TCGType data_type, TCGReg data_reg,
 static const TCGOutOpQemuLdSt outop_qemu_st = {
     .base.static_constraint = C_O0_I2(rz, r),
     .out = tgen_qemu_st,
+};
+
+static void tgen_qemu_cmpxchg(TCGContext *s, TCGType type, TCGReg ret,
+                              TCGReg addr, TCGReg cmpv, TCGReg newv,
+                              MemOpIdx oi)
+{
+    TCGLabelQemuLdst *ldst;
+    HostAddress h;
+    TCGReg base;
+
+    tcg_debug_assert(ret == cmpv);
+
+    /*
+     * The address is aligned or the operation fails, so the slow path of a
+     * store, which raises the same SIGBUS, will do.
+     */
+    ldst = prepare_host_addr(s, &h, addr, oi, false);
+    if (h.index == TCG_REG_XZR) {
+        base = h.base;
+    } else {
+        base = TCG_REG_TMP2;
+        if (h.index_ext == TCG_TYPE_I32) {
+            tcg_out_insn(s, addsub_ext, ADD, TCG_TYPE_I64, base,
+                         h.base, h.index, MO_32, 0);
+        } else {
+            tcg_out_insn(s, addsub_shift, ADD, 1, base, h.base, h.index);
+        }
+    }
+    tcg_out_insn(s, cas, CASAL, type, ret, newv, base);
+
+    if (ldst) {
+        ldst->type = type;
+        ldst->datalo_reg = newv;
+        ldst->datahi_reg = -1;
+        ldst->raddr = tcg_splitwx_to_rx(s->code_ptr);
+    }
+}
+
+static const TCGOutOpQemuCmpxchg outop_qemu_cmpxchg = {
+    .base.static_constraint = C_O1_I3(r, r, 0, r),
+    .out = tgen_qemu_cmpxchg,
 };
 
 static void tcg_out_qemu_ldst_i128(TCGContext *s, TCGReg datalo, TCGReg datahi,

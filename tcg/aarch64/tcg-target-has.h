@@ -23,6 +23,10 @@
 #define TCG_TARGET_HAS_fold_inputs
 #define TCG_TARGET_HAS_alu_sh
 
+/* With CASAL; see gen_inline_cmpxchg. */
+#define TCG_TARGET_HAS_qemu_cmpxchg_op
+#define TCG_TARGET_HAS_qemu_cmpxchg     (!tcg_use_softmmu && have_lse)
+
 /*
  * Without FEAT_LSE2, we must use LDXP+STXP to implement atomic 128-bit load,
  * which requires writable pages.  We must defer to the helper for user-only,
