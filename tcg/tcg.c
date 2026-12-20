@@ -4044,7 +4044,7 @@ static void loop_pass(TCGContext *s)
 {
     s->gen_tb->loops = false;
 #ifdef TCG_TARGET_HAS_loop_tb
-    enum { SCRATCH_REGS = 7 };
+    enum { SCRATCH_REGS = 6 };
     TCGOp *back = s->loop_op, *op, *next, *head;
     bool *first, *written, *stale, needs_env = false;
     int nb = 0, max;
