@@ -99,6 +99,15 @@ void tcg_gen_goto_tb(unsigned idx);
 void tcg_gen_loop_back(void);
 
 /**
+ * tcg_gen_mul_rows() - tell what the loop of tcg_gen_loop_back() does
+ * @rows: the description
+ *
+ * Call this right after tcg_gen_loop_back().  It is a hint, with which the
+ * host may run some of the iterations faster.
+ */
+void tcg_gen_mul_rows(const TCGMulRows *rows);
+
+/**
  * tcg_gen_lookup_and_goto_ptr() - look up the current TB, jump to it if valid
  * @addr: Guest address of the target TB
  *

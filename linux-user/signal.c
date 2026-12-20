@@ -1093,7 +1093,12 @@ static void host_signal_handler(int host_sig, siginfo_t *info, void *puc)
 #ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
         if (host_sig == SIGSEGV || host_sig == SIGBUS) {
             TCGFaultRegs regs;
+            uintptr_t resume = cpu_fast_loop_resume(host_signal_pc(uc));
 
+            if (resume) {
+                host_signal_set_pc(uc, resume);
+                return;
+            }
 #ifdef HOST_SIGNAL_ALIGN_TRAP
             host_align_trap_handler(cpu, uc);
 #endif

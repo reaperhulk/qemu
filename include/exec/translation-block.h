@@ -98,6 +98,12 @@ struct TranslationBlock {
 
     /* Jumps to itself, which unlinking does not undo; see loop_pass(). */
     bool loops;
+    /*
+     * Host code from fast_start to fast_end, relative to tc.ptr, runs several
+     * iterations of such a loop at once.  If an access there faults, go on at
+     * fast_resume, which repeats it insn by insn.
+     */
+    uint16_t fast_start, fast_end, fast_resume;
 
     struct tb_tc tc;
 

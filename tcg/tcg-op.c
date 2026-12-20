@@ -1851,6 +1851,16 @@ void tcg_gen_loop_back(void)
 #endif
 }
 
+void tcg_gen_mul_rows(const TCGMulRows *rows)
+{
+#ifdef TCG_TARGET_HAS_mul_rows
+    if (tcg_ctx->loop_op) {
+        tcg_ctx->has_mul_rows = true;
+        tcg_ctx->mul_rows = *rows;
+    }
+#endif
+}
+
 void tcg_gen_goto_ptr(TCGv_ptr ptr)
 {
     tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));

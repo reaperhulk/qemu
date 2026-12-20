@@ -1095,6 +1095,13 @@ typedef struct TCGOutOpAluSh {
                 TCGOpcode opc, TCGOpcode shift, unsigned count);
 } TCGOutOpAluSh;
 
+/* The host registers for TCGMulRows. */
+typedef struct TCGMulRowsRegs {
+    int t, p[4], m[4], c[4], n, x, y, equal_n[2], zero, one;
+    int ofs[4];
+    TCGReg tmp[6];
+} TCGMulRowsRegs;
+
 /* ret = a * b + c */
 typedef struct TCGOutOpMadd {
     TCGOutOp base;
@@ -2023,6 +2030,7 @@ void tcg_func_start(TCGContext *s)
 #endif
 #ifdef TCG_TARGET_HAS_loop_tb
     s->loop_op = NULL;
+    s->has_mul_rows = false;
 #endif
 
     QTAILQ_INIT(&s->ops);
@@ -4245,6 +4253,7 @@ static void guest_slot_pass(TCGContext *s)
 static void loop_pass(TCGContext *s)
 {
     s->gen_tb->loops = false;
+    s->gen_tb->fast_start = s->gen_tb->fast_end = 0;
 #ifdef TCG_TARGET_HAS_loop_tb
     enum { SCRATCH_REGS = 6 };
     TCGOp *back = s->loop_op, *op, *next, *head;
@@ -7901,6 +7910,66 @@ static int tcg_loop_output_reg(TCGContext *s, const TCGOp *op, TCGTemp *ts,
     return -1;
 }
 
+#ifdef TCG_TARGET_HAS_mul_rows
+/* Return the register of @ts in the loop, or -1 if it has none. */
+static int loop_reg_of(TCGContext *s, const TCGTemp *ts, bool written)
+{
+    for (int i = 0; i < s->nb_loop_regs; i++) {
+        if (s->loop_regs[i].ts == ts) {
+            return written && !s->loop_regs[i].dirty ? -1
+                                                     : s->loop_regs[i].reg;
+        }
+    }
+    return -1;
+}
+
+/*
+ * Run all but the last iterations of a loop as in TCGMulRows faster.  The
+ * last one is left to the ordinary code, which can end the loop.
+ */
+static void tcg_reg_alloc_mul_rows(TCGContext *s)
+{
+    const TCGMulRows *m = &s->mul_rows;
+    TCGRegSet set = tcg_target_available_regs[TCG_TYPE_I64] &
+                    ~s->reserved_regs;
+    TCGMulRowsRegs r;
+    int bad = 0;
+
+#define REG(F, TS, W)  (bad |= (r.F = loop_reg_of(s, TS, W)))
+    REG(t, m->t, true);
+    REG(n, m->n, true);
+    REG(x, m->x, true);
+    REG(y, m->y, true);
+    REG(zero, m->zero, true);
+    REG(one, m->one, true);
+    REG(equal_n[0], m->equal_n[0], true);
+    REG(equal_n[1], m->equal_n[1], true);
+    for (int i = 0; i < 4; i++) {
+        REG(p[i], m->p[i], true);
+        REG(c[i], m->c[i], true);
+        REG(m[i], m->m[i], false);
+        r.ofs[i] = m->ofs[i];
+    }
+#undef REG
+    if (bad < 0) {
+        return;
+    }
+    for (int i = 0; i < TCG_TARGET_NB_REGS; i++) {
+        if (s->reg_to_temp[i]) {
+            tcg_regset_reset_reg(set, i);
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(r.tmp); i++) {
+        if (!set) {
+            return;
+        }
+        r.tmp[i] = tcg_regset_first(set);
+        tcg_regset_reset_reg(set, r.tmp[i]);
+    }
+    tcg_out_mul_rows(s, &r);
+}
+#endif
+
 static void tcg_reg_alloc_loop_head(TCGContext *s)
 {
     tcg_reg_alloc_bb_end(s, s->reserved_regs);
@@ -7918,6 +7987,11 @@ static void tcg_reg_alloc_loop_head(TCGContext *s)
         /* None was spilled for another. */
         tcg_debug_assert(s->loop_regs[i].ts->val_type == TEMP_VAL_REG);
     }
+#ifdef TCG_TARGET_HAS_mul_rows
+    if (s->has_mul_rows) {
+        tcg_reg_alloc_mul_rows(s);
+    }
+#endif
     s->loop_top = s->code_ptr;
 }
 

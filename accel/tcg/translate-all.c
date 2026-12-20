@@ -147,6 +147,25 @@ static int encode_search(TranslationBlock *tb, uint8_t *block)
 }
 
 #ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
+uintptr_t cpu_fast_loop_resume(uintptr_t host_pc)
+{
+    TranslationBlock *tb;
+    uintptr_t ofs;
+
+    if (!in_code_gen_buffer((const void *)(host_pc - tcg_splitwx_diff))) {
+        return 0;
+    }
+    tb = tcg_tb_lookup(host_pc);
+    if (!tb) {
+        return 0;
+    }
+    ofs = host_pc - (uintptr_t)tb->tc.ptr;
+    if (ofs < tb->fast_start || ofs >= tb->fast_end) {
+        return 0;
+    }
+    return (uintptr_t)tb->tc.ptr + tb->fast_resume;
+}
+
 void cpu_restore_lazy_globals(CPUState *cpu, uintptr_t host_pc,
                               const TCGFaultRegs *host_regs)
 {
