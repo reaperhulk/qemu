@@ -107,6 +107,9 @@ void tcg_gen_loop_back(void);
  */
 void tcg_gen_mul_rows(const TCGMulRows *rows);
 
+/* Likewise for a loop as described at TCGMulRow. */
+void tcg_gen_mul_row(const TCGMulRow *row);
+
 /**
  * tcg_gen_lookup_and_goto_ptr() - look up the current TB, jump to it if valid
  * @addr: Guest address of the target TB

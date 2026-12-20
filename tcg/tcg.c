@@ -1107,6 +1107,13 @@ typedef struct TCGMulRowsRegs {
     TCGReg tmp[6];
 } TCGMulRowsRegs;
 
+/* Likewise for TCGMulRow. */
+typedef struct TCGMulRowRegs {
+    int t, p, end, m, c, x, y, diff[2], carry, overflow;
+    int diff_ofs[2], carry_ofs, overflow_ofs;
+    TCGReg tmp[6];
+} TCGMulRowRegs;
+
 /* ret = a * b + c */
 typedef struct TCGOutOpMadd {
     TCGOutOp base;
@@ -2036,6 +2043,7 @@ void tcg_func_start(TCGContext *s)
 #ifdef TCG_TARGET_HAS_loop_tb
     s->loop_op = NULL;
     s->has_mul_rows = false;
+    s->has_mul_row = false;
 #endif
 
     QTAILQ_INIT(&s->ops);
@@ -8302,6 +8310,47 @@ static void tcg_reg_alloc_mul_rows(TCGContext *s)
 }
 #endif
 
+#ifdef TCG_TARGET_HAS_mul_row
+/* As above, for TCGMulRow. */
+static void tcg_reg_alloc_mul_row(TCGContext *s)
+{
+    const TCGMulRow *m = &s->mul_row;
+    TCGRegSet set = tcg_target_available_regs[TCG_TYPE_I64] &
+                    ~s->reserved_regs;
+    TCGMulRowRegs r;
+    int bad = 0;
+
+    bad |= (r.t = loop_reg_of(s, m->t, true));
+    bad |= (r.p = loop_reg_of(s, m->p, true));
+    bad |= (r.c = loop_reg_of(s, m->c, true));
+    bad |= (r.x = loop_reg_of(s, m->x, true));
+    bad |= (r.y = loop_reg_of(s, m->y, true));
+    bad |= (r.m = loop_reg_of(s, m->m, false));
+    bad |= (r.end = loop_reg_of(s, m->end, false));
+    for (int i = 0; i < 2; i++) {
+        bad |= (r.diff[i] = loop_flag_of(s, m->diff[i], &r.diff_ofs[i]));
+    }
+    bad |= (r.carry = loop_flag_of(s, m->carry, &r.carry_ofs));
+    bad |= (r.overflow = loop_flag_of(s, m->overflow, &r.overflow_ofs));
+    if (bad < 0) {
+        return;
+    }
+    for (int i = 0; i < TCG_TARGET_NB_REGS; i++) {
+        if (s->reg_to_temp[i]) {
+            tcg_regset_reset_reg(set, i);
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(r.tmp); i++) {
+        if (!set) {
+            return;
+        }
+        r.tmp[i] = tcg_regset_first(set);
+        tcg_regset_reset_reg(set, r.tmp[i]);
+    }
+    tcg_out_mul_row_loop(s, &r);
+}
+#endif
+
 static void tcg_reg_alloc_loop_head(TCGContext *s)
 {
     tcg_reg_alloc_bb_end(s, s->reserved_regs);
@@ -8327,6 +8376,11 @@ static void tcg_reg_alloc_loop_head(TCGContext *s)
 #if defined(TCG_TARGET_HAS_mul_rows) && !defined(TCG_TARGET_MUL_ROWS_IN_ENV)
     if (s->has_mul_rows) {
         tcg_reg_alloc_mul_rows(s);
+    }
+#endif
+#ifdef TCG_TARGET_HAS_mul_row
+    if (s->has_mul_row) {
+        tcg_reg_alloc_mul_row(s);
     }
 #endif
     s->loop_top = s->code_ptr;

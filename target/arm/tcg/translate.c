@@ -1551,6 +1551,98 @@ static void gen_mul_rows(DisasContext *s)
     rows.zero = tcgv_i32_temp(cpu_VF);
     tcg_gen_mul_rows(&rows);
 }
+
+/*
+ * Look for a loop that adds a multiple of one number to another with UMAAL,
+ * two words at once, and tell TCG about it.
+ */
+static void gen_mul_row(DisasContext *s)
+{
+    CPUARMState *env = cpu_env(tcg_ctx->cpu);
+    uint32_t w[10], cmp, bne, pc = s->base.pc_first, seen = 0;
+    int t, p, end, m, c, x, y;
+    TCGMulRow row;
+
+    if (s->be_data != MO_LE || s->align_mem || s->base.num_insns != 12) {
+        return;
+    }
+    for (int i = 0; i < 10; i++) {
+        if (s->thumb) {
+            w[i] = mul_rows_t32_insn(env, s, &pc);
+        } else {
+            w[i] = arm_ldl_code(env, &s->base, pc, s->sctlr_b);
+            pc += 4;
+        }
+    }
+    y = extract32(w[0], 12, 4);
+    p = extract32(w[0], 16, 4);
+    x = extract32(w[1], 12, 4);
+    t = extract32(w[1], 16, 4);
+    m = extract32(w[2], 8, 4);
+    c = extract32(w[2], 16, 4);
+    for (int j = 0; j < 2; j++) {
+        const uint32_t *v = w + j * 4;
+
+        if (v[0] != (0xe5900000 | p << 16 | y << 12 | j * 4) ||
+            v[1] != (0xe5900000 | t << 16 | x << 12 | j * 4) ||
+            v[2] != (0xe0400090 | c << 16 | x << 12 | m << 8 | y) ||
+            v[3] != (0xe5800000 | t << 16 | x << 12 | j * 4)) {
+            return;
+        }
+    }
+    if (w[8] != (0xe2800008 | t * 0x11000) ||
+        w[9] != (0xe2800008 | p * 0x11000)) {
+        return;
+    }
+
+    /* Then CMP, and BNE, whose target is the start of the TB. */
+    if (s->thumb) {
+        cmp = arm_lduw_code(env, &s->base, pc, s->sctlr_b);
+        bne = arm_lduw_code(env, &s->base, pc + 2, s->sctlr_b);
+        end = extract32(cmp, 3, 4);
+        /* T1, which has only low registers, or T2 */
+        if ((cmp != (0x4280 | end << 3 | p) || end > 7 || p > 7) &&
+            cmp != (0x4500 | (p & 8) << 4 | end << 3 | (p & 7))) {
+            return;
+        }
+        if (s->pc_curr != pc + 2 || (bne & 0xff00) != 0xd100) {
+            return;
+        }
+    } else {
+        cmp = arm_ldl_code(env, &s->base, pc, s->sctlr_b);
+        bne = arm_ldl_code(env, &s->base, pc + 4, s->sctlr_b);
+        end = extract32(cmp, 0, 4);
+        if (cmp != (0xe1500000 | p << 16 | end) ||
+            s->pc_curr != pc + 4 || bne >> 24 != 0x1a) {
+            return;
+        }
+    }
+
+    /* All registers differ, and none is the pc. */
+    {
+        int all[] = { t, p, end, m, c, x, y };
+
+        for (int i = 0; i < ARRAY_SIZE(all); i++) {
+            if (all[i] == 15 || (seen & (1u << all[i]))) {
+                return;
+            }
+            seen |= 1u << all[i];
+        }
+    }
+
+    row.t = tcgv_i32_temp(cpu_R[t]);
+    row.p = tcgv_i32_temp(cpu_R[p]);
+    row.end = tcgv_i32_temp(cpu_R[end]);
+    row.m = tcgv_i32_temp(cpu_R[m]);
+    row.c = tcgv_i32_temp(cpu_R[c]);
+    row.x = tcgv_i32_temp(cpu_R[x]);
+    row.y = tcgv_i32_temp(cpu_R[y]);
+    row.diff[0] = tcgv_i32_temp(cpu_NF);
+    row.diff[1] = tcgv_i32_temp(cpu_ZF);
+    row.carry = tcgv_i32_temp(cpu_CF);
+    row.overflow = tcgv_i32_temp(cpu_VF);
+    tcg_gen_mul_row(&row);
+}
 #endif
 
 /* This will end the TB but doesn't guarantee we'll return to
@@ -1569,6 +1661,7 @@ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
             tcg_gen_loop_back();
 #ifdef CONFIG_USER_ONLY
             gen_mul_rows(s);
+            gen_mul_row(s);
 #endif
         }
         /*

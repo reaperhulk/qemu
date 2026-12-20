@@ -431,6 +431,24 @@ typedef struct TCGMulRows {
     int ofs[4];         /* in bytes */
 } TCGMulRows;
 
+/*
+ * A loop over one row of 32-bit words, which does in each iteration
+ *     for (j = 0; j < 2; j++) {
+ *         y = p[j];
+ *         x = t[j];
+ *         c:x = y * m + x + c;
+ *         t[j] = x;
+ *     }
+ *     t += 2;  p += 2;
+ * and repeats if p is not @end.  All are globals, and the loop writes no
+ * others than these and the flags of the comparison of p with @end: the ones
+ * in diff, set to p - end, and carry and overflow.
+ */
+typedef struct TCGMulRow {
+    TCGTemp *t, *p, *end, *m, *c, *x, *y;
+    TCGTemp *diff[2], *carry, *overflow;
+} TCGMulRow;
+
 struct TCGContext {
     uintptr_t pool_cur, pool_end;
     TCGPool *pool_first, *pool_current, *pool_first_large;
@@ -500,6 +518,8 @@ struct TCGContext {
     /* Set if the loop multiplies and adds rows of words. */
     bool has_mul_rows;
     TCGMulRows mul_rows;
+    bool has_mul_row;
+    TCGMulRow mul_row;
 #endif
 
 #ifdef CONFIG_PLUGIN
