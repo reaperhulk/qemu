@@ -1,10 +1,13 @@
 # Builds the qemu-user binaries that pyca/verified-garbage's CI runs its
 # tests under, tests them, and publishes them as a GitHub Release:
 #
-# * qemu-riscv64 and qemu-ppc64le, for x86-64 Linux hosts, which run the
-#   PPC64LE and RISC-V tests on x86-64 runners;
-# * qemu-arm, for arm64 Linux hosts, which runs the ARMv7 and Thumb tests on
-#   arm64 runners whose cores have no AArch32.
+# * for x86-64 Linux hosts: qemu-riscv64, qemu-ppc64le and qemu-arm, which
+#   run the RISC-V, PPC64LE, and ARMv7 and Thumb tests on x86-64 runners;
+# * for arm64 Linux hosts: qemu-arm-aarch64, a qemu-arm that runs the ARMv7
+#   and Thumb tests on arm64 runners whose cores have no AArch32.
+#
+# The x86-64 binaries are named as QEMU names them; the arm64 ones carry the
+# suffix -aarch64.
 #
 # A push of a tag `vg-YYYYMMDD.N` builds, tests and publishes. A manual run
 # (workflow_dispatch) builds and tests only, as a dry run. The tag must point
@@ -45,19 +48,23 @@ jobs:
         include:
           - host: x86_64
             os: ubuntu-24.04
-            targets: riscv64-linux-user,ppc64le-linux-user
-            binaries: qemu-riscv64 qemu-ppc64le
+            targets: riscv64-linux-user,ppc64le-linux-user,arm-linux-user
+            binaries: qemu-riscv64 qemu-ppc64le qemu-arm
+            suffix: ""
             options: >-
               -Dx86_version=3
               --cross-cc-riscv64=riscv64-linux-gnu-gcc
               --cross-cc-ppc64le=powerpc64le-linux-gnu-gcc
+              --cross-cc-arm=arm-linux-gnueabihf-gcc
             cross-packages: >-
               gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
               gcc-powerpc64le-linux-gnu libc6-dev-ppc64el-cross
+              gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
           - host: aarch64
             os: ubuntu-24.04-arm
             targets: arm-linux-user
             binaries: qemu-arm
+            suffix: -aarch64
             options: --cross-cc-arm=arm-linux-gnueabihf-gcc
             cross-packages: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
     steps:
@@ -101,21 +108,22 @@ jobs:
         env:
           REF_NAME: ${{ github.ref_name }}
           BINARIES: ${{ matrix.binaries }}
+          SUFFIX: ${{ matrix.suffix }}
           HOST: ${{ matrix.host }}
         run: |
           mkdir dist
           for q in $BINARIES; do
-            strip -o "dist/$q" "build/$q"
+            strip -o "dist/$q$SUFFIX" "build/$q"
           done
           {
             echo "ref: $REF_NAME"
             echo "commit: $GITHUB_SHA"
             echo "upstream version: $(cat VERSION)"
-            echo "host: $HOST Linux; binaries: $BINARIES"
+            echo "host: $HOST Linux; binaries: $(for q in $BINARIES; do printf '%s ' "$q$SUFFIX"; done)"
             echo "built on: $(. /etc/os-release && echo "$PRETTY_NAME"), $(gcc --version | head -n1)"
             echo "configure: $(sed -n 's/^# Configured with: //p' build/config.log)"
             echo
-            "dist/${BINARIES%% *}" --version | head -n1
+            "dist/${BINARIES%% *}$SUFFIX" --version | head -n1
           } > "dist/build-info-$HOST.txt"
           cat "dist/build-info-$HOST.txt"
           file dist/qemu-*
@@ -130,7 +138,7 @@ jobs:
   # runner whose cores have AArch32 (where verified-garbage's ci/arm32-run
   # would run them natively).
   smoke-test:
-    name: smoke-test (${{ matrix.target }})
+    name: smoke-test (${{ matrix.target }} on ${{ matrix.host }})
     needs: build
     runs-on: ${{ matrix.os }}
     strategy:
@@ -151,17 +159,29 @@ jobs:
             target: powerpc64le-unknown-linux-gnu
             cross: powerpc64le-linux-gnu
             libc: ppc64el
-          - host: aarch64
-            os: ubuntu-24.04-arm
+          - host: x86_64
+            os: ubuntu-24.04
             qemu: arm
             target: armv7-unknown-linux-gnueabihf
             cross: arm-linux-gnueabihf
             libc: armhf
           # The same ARM code assembled as T32 (verified-garbage's
           # rust-thumb job).
+          - host: x86_64
+            os: ubuntu-24.04
+            qemu: arm
+            target: thumbv7neon-unknown-linux-gnueabihf
+            cross: arm-linux-gnueabihf
+            libc: armhf
           - host: aarch64
             os: ubuntu-24.04-arm
-            qemu: arm
+            qemu: arm-aarch64
+            target: armv7-unknown-linux-gnueabihf
+            cross: arm-linux-gnueabihf
+            libc: armhf
+          - host: aarch64
+            os: ubuntu-24.04-arm
+            qemu: arm-aarch64
             target: thumbv7neon-unknown-linux-gnueabihf
             cross: arm-linux-gnueabihf
             libc: armhf
@@ -269,8 +289,8 @@ jobs:
           {
             echo "qemu-user for pyca/verified-garbage's CI, static:"
             echo
-            echo "* qemu-riscv64, qemu-ppc64le: x86-64 Linux hosts (x86-64-v3)"
-            echo "* qemu-arm: arm64 Linux hosts"
+            echo "* qemu-riscv64, qemu-ppc64le, qemu-arm: x86-64 Linux hosts (x86-64-v3)"
+            echo "* qemu-arm-aarch64: arm64 Linux hosts"
             echo
             echo '```'
             cat dist/SHA256SUMS
