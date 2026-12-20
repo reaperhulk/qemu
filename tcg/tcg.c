@@ -4839,10 +4839,18 @@ static void xor_rotate_pass(TCGContext *s)
                                    TCG_TYPE_I32, 2);
         new->args[0] = lo;
         new->args[1] = x;
-        new = tcg_op_insert_before(s, shl, INDEX_op_rotl, TCG_TYPE_I32, 3);
+        if (tcg_op_supported(INDEX_op_rotl, TCG_TYPE_I32, 0)) {
+            new = tcg_op_insert_before(s, shl, INDEX_op_rotl,
+                                       TCG_TYPE_I32, 3);
+            new->args[2] = temp_arg(tcg_constant_internal(TCG_TYPE_I32, k));
+        } else {
+            new = tcg_op_insert_before(s, shl, INDEX_op_rotr,
+                                       TCG_TYPE_I32, 3);
+            new->args[2] = temp_arg(tcg_constant_internal(TCG_TYPE_I32,
+                                                          32 - k));
+        }
         new->args[0] = rot;
         new->args[1] = lo;
-        new->args[2] = temp_arg(tcg_constant_internal(TCG_TYPE_I32, k));
         new = tcg_op_insert_before(s, shl, INDEX_op_ext_i32_i64,
                                    TCG_TYPE_I64, 2);
         new->args[0] = res;
