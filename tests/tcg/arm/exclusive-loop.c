@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * Loops of LDREXD and STREXD as compilers emit them, which QEMU translates
- * as one operation.  Each is compared, registers, flags and memory, with the
- * same loop with a NOP in it, which is translated insn by insn.
+ * Loops of LDREXD and STREXD as compilers emit them.  Each is compared,
+ * registers, flags and memory, with the same loop with a NOP in it.
  */
 #include <assert.h>
 #include <pthread.h>
