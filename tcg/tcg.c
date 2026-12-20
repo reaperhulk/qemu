@@ -9085,6 +9085,40 @@ static void tcg_reg_note_uses(TCGContext *s, const TCGOp *op)
     s->op_pos++;
 }
 
+/*
+ * If the output must be in the register of the first input, that needs a copy
+ * unless this is the last use of the input.  If instead it is the last use of
+ * the second input, and the operation is commutative, swap them.
+ */
+static void prefer_dead_input(TCGOp *op)
+{
+    const TCGArgConstraint *args_ct;
+    const TCGLifeData dead1 = DEAD_ARG << 1, dead2 = DEAD_ARG << 2;
+    TCGArg arg;
+
+    if ((op->life & (dead1 | dead2)) != dead2) {
+        return;
+    }
+    switch (op->opc) {
+    case INDEX_op_add:
+    case INDEX_op_and:
+    case INDEX_op_mul:
+    case INDEX_op_or:
+    case INDEX_op_xor:
+        break;
+    default:
+        return;
+    }
+    args_ct = opcode_args_ct(op);
+    if (!args_ct[1].ialias || temp_readonly(arg_temp(op->args[2]))) {
+        return;
+    }
+    arg = op->args[1];
+    op->args[1] = op->args[2];
+    op->args[2] = arg;
+    op->life ^= dead1 | dead2;
+}
+
 static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 {
     const TCGLifeData arg_life = op->life;
@@ -10880,6 +10914,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             /* Note: in order to speed up the code, it would be much
                faster to have specialized register allocator functions for
                some common argument patterns */
+            prefer_dead_input(op);
             tcg_reg_alloc_op(s, op);
             break;
         }
