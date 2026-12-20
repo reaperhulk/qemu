@@ -5720,7 +5720,6 @@ static bool carry_used_after(TCGOp *op)
     }
     return false;
 }
-#endif
 
 /*
  * @op is "addci ca, 0, 0" where ca is a temp, which is used only by
@@ -5799,6 +5798,7 @@ static bool add_carry_early(TCGContext *s, TCGOp *op)
 #endif
     return false;
 }
+#endif
 
 /*
  * "addci ca, 0, 0" gives a carry as a value, and "add d, x, ca" adds it to
