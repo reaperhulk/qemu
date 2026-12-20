@@ -25,6 +25,7 @@ tests += {
   '../ppc64/carry_fault.c': {'qemu_args': ['-cpu', 'POWER9']},
   '../ppc64/mul_pair.c': {},
   '../ppc64/ca32.c': {'qemu_args': ['-cpu', 'POWER9']},
+  '../ppc64/carry_align.c': {'cc_feat': 'power8'},
   '../ppc64/carry_chain.c': {},
   '../ppc64/dcbz_reserve.c': {},
   '../ppc64/mffsce.c': {},
