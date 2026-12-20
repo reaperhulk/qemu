@@ -2520,6 +2520,17 @@ static const TCGOutOpBinary outop_mul = {
     .out_rrr = tgen_mul,
 };
 
+static void tgen_madd(TCGContext *s, TCGType type, TCGReg ret, TCGReg a,
+                      TCGReg b, TCGReg c)
+{
+    tcg_out_insn(s, rrrr, MADD, type, ret, a, b, c);
+}
+
+static const TCGOutOpMadd outop_madd = {
+    .base.static_constraint = C_O1_I3(r, r, r, r),
+    .out = tgen_madd,
+};
+
 static const TCGOutOpMul2 outop_muls2 = {
     .base.static_constraint = C_NotImplemented,
 };

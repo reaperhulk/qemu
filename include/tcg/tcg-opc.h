@@ -102,6 +102,7 @@ DEF(umin, 1, 2, 0, TCG_OPF_INT)
 DEF(xor, 1, 2, 0, TCG_OPF_INT)
 /* d = a OP (b SHIFT imm), from fold_inputs_pass; see TCG_ALU_SH */
 DEF(alu_sh, 1, 2, 1, TCG_OPF_INT)
+DEF(madd, 1, 3, 0, TCG_OPF_INT)
 
 DEF(addco, 1, 2, 0, TCG_OPF_INT | TCG_OPF_CARRY_OUT)
 DEF(addc1o, 1, 2, 0, TCG_OPF_INT | TCG_OPF_CARRY_OUT)
