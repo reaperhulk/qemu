@@ -5,12 +5,8 @@ T = {"sha512": ("verified_garbage", "hashes::sha512::tests::incremental"),
      "rsas": ("tests", "wycheproof::rsa_pkcs1_enc::rsa_pkcs1_test"),
      "oaep": ("tests", "wycheproof::rsa_oaep::rsa_oaep_every_pair"),
      "dsa": ("verified_garbage", "dsa::tests::cavp_signatures_0"),
-     "shkeygen": ("tests", "acvp::slhdsa_shake_128s::keygen"),
      "sm4": ("tests", "draft_ribose_sm4::sm4_ecb::repeated_example_6_encrypt"),
-     "sha1": ("tests", "wycheproof::pbkdf2_sha1::pbkdf2_hmac_sha1_vectors"),
-     "scrypt": ("tests", "rfc7914::rfc7914_vectors"),
-     "mldsa": ("tests", "acvp::mldsa65::sigver"),
-     "sha2": ("tests", "acvp::slhdsa_sha2_128s::sigver")}
+     "scrypt": ("tests", "rfc7914::rfc7914_vectors")}
 Q = sys.argv[1].split(",")
 part = re.search(r"CPU part\s*: (\S+)", open("/proc/cpuinfo").read())[1]
 v3 = part == "0xd84"
@@ -27,7 +23,7 @@ def run(q, b, args):
     return v.ru_utime + v.ru_stime - u.ru_utime - u.ru_stime
 
 res = {}
-for r in range(5 if v3 else 2):
+for r in range(7 if v3 else 4):
     for n, (b, t) in T.items():
         for q in Q if r % 2 == 0 else Q[::-1]:
             res.setdefault((n, q), []).append(run(q, b, ["--exact", t, "--test-threads", "1"]))
@@ -35,8 +31,9 @@ for n in T:
     print(f"ONE {part} {n:9}", " ".join(f"{q} {min(res[n, q]):.2f} {min(res[n, q]) / min(res[n, Q[0]]):.3f}" for q in Q), flush=True)
 if v3:
     tot = {}
+    S = ["rel3", "main", "new"]
     for r in range(3):
-        for q in Q if r % 2 == 0 else Q[::-1]:
+        for q in S if r % 2 == 0 else S[::-1]:
             tot.setdefault(q, []).append(sum(run(q, b, ["--test-threads", str(os.cpu_count())]) for b in ("tests", "verified_garbage")))
-    for q in Q:
-        print(f"SUITE {part} {q}", sorted(round(x, 1) for x in tot[q]), f"{sorted(tot[q])[1] / sorted(tot[Q[0]])[1]:.3f}", flush=True)
+    for q in S:
+        print(f"SUITE {part} {q}", sorted(round(x, 1) for x in tot[q]), f"{sorted(tot[q])[1] / sorted(tot[S[0]])[1]:.3f}", flush=True)
