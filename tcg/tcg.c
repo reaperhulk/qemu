@@ -8774,7 +8774,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 #ifdef TCG_TARGET_HAS_INLINE_QEMU_LDST
     bool lazy_globals = false;
     uint32_t lazy_regs[TCG_TARGET_NB_FAULT_REGS];
-    LazyRecipe lazy_recipe;
+    LazyRecipe lazy_recipe = { 0 };
 #endif
 
     if (def->flags & TCG_OPF_CARRY_IN) {
