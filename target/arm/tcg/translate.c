@@ -3174,7 +3174,8 @@ static bool trans_UMAAL(DisasContext *s, arg_UMAAL *a)
     t1 = load_reg(s, a->rd);
     tcg_gen_extu_i32_i64(acc, t1);
     tcg_gen_add_i64(r, r, acc);
-    tcg_gen_extr_i64_i32(t0, t1, r);
+    tcg_gen_extrh_i64_i32(t1, r);
+    tcg_gen_extrl_i64_i32(t0, r);
     store_reg(s, a->ra, t0);
     store_reg(s, a->rd, t1);
     return true;

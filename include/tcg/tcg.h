@@ -359,6 +359,8 @@ struct TCGOp {
 
 /* For INDEX_op_addci: set by liveness, a later op uses the same carry-in. */
 #define TCGOP_ADDCI_KEEPS_CARRY  1
+/* For INDEX_op_extrl_i64_i32: nothing reads the high half of the output. */
+#define TCGOP_EXTRL_LOW_ONLY     1
 
 /*
  * For INDEX_op_qemu_ld: the output goes to a vector register.
@@ -517,6 +519,7 @@ struct TCGContext {
      */
     bool carry_live;
     bool has_addci;             /* set by liveness_pass_1 */
+    bool has_extrl;             /* likewise */
 
     /* For backend use: the host carry flag holds setcond_cf_reg here. */
     const void *setcond_cf_ptr;

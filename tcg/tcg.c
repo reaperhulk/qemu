@@ -5288,6 +5288,109 @@ static void carry_from_add_pass(TCGContext *s)
 #endif
 }
 
+/* Whether @op, if its type is I32, reads only the low half of input @i. */
+static bool op_reads_low_half(const TCGOp *op, int i)
+{
+    if (TCGOP_TYPE(op) != TCG_TYPE_I32) {
+        return false;
+    }
+    switch (op->opc) {
+    case INDEX_op_add:
+    case INDEX_op_sub:
+    case INDEX_op_mul:
+    case INDEX_op_and:
+    case INDEX_op_andc:
+    case INDEX_op_or:
+    case INDEX_op_xor:
+        return true;
+    case INDEX_op_st:
+        return i == 0;
+    case INDEX_op_qemu_st:
+        return i == 0 && (get_memop(op->args[2]) & MO_SIZE) <= MO_32;
+    default:
+        return false;
+    }
+}
+
+/*
+ * With TCG_TARGET_I32_ZERO_EXTENDED, extrl_i64_i32 clears the high half of a
+ * register, for uses of it as a 64-bit value or as an address.  Find those
+ * that have no such use: they are only a new name for the register.
+ *
+ * Globals are written to env as 32 bits, also when a guest access faults.
+ * This must come after all passes that change what reads a temp.
+ */
+static void extrl_low_only_pass(TCGContext *s)
+{
+#ifdef TCG_TARGET_I32_ZERO_EXTENDED
+    bool *high = tcg_malloc((s->nb_temps + s->nb_globals) * sizeof(bool));
+    bool *next = high + s->nb_temps, again = false;
+    TCGOp *op;
+
+    /*
+     * The end of a loop's iteration needs of the globals what the start of
+     * the next one does.  Assume that it needs all, find out what that is
+     * at the start, and do it again with that, which is still enough.
+     */
+    memset(next, true, s->nb_globals * sizeof(bool));
+ restart:
+    memset(high, false, s->nb_temps * sizeof(bool));
+    QTAILQ_FOREACH_REVERSE(op, &s->ops, link) {
+        const TCGOpDef *def = &tcg_op_defs[op->opc];
+        int nb_oargs = def->nb_oargs, nb_iargs = def->nb_iargs;
+        bool out_high = true;
+
+        if (op->opc == INDEX_op_insn_start || op->opc == INDEX_op_discard) {
+            continue;
+        }
+        if (op->opc == INDEX_op_call) {
+            nb_oargs = TCGOP_CALLO(op);
+            nb_iargs = TCGOP_CALLI(op);
+        } else if (op->opc == INDEX_op_loop_back) {
+            /* The next iteration gets the globals in registers. */
+            memcpy(high, next, s->nb_globals * sizeof(bool));
+        } else if (op->opc == INDEX_op_loop_head && !again) {
+            memcpy(next, high, s->nb_globals * sizeof(bool));
+            again = true;
+            goto restart;
+        }
+        if (nb_oargs == 1 && op->args[0]) {
+            out_high = high[temp_idx(arg_temp(op->args[0]))];
+        }
+        for (int i = 0; i < nb_oargs; i++) {
+            if (op->args[i]) {
+                high[temp_idx(arg_temp(op->args[i]))] = false;
+            }
+        }
+        if (op->opc == INDEX_op_extrl_i64_i32) {
+            TCGOP_FLAGS(op) = out_high ? 0 : TCGOP_EXTRL_LOW_ONLY;
+        }
+        if (op->fault_recipe) {
+            /* The fault handler reads whole registers. */
+            const TCGFaultRecipe *r = &s->fault_recipes[op->fault_recipe - 1];
+
+            for (int i = 0; i < ARRAY_SIZE(r->xor_in) && r->xor_in[i]; i++) {
+                high[temp_idx(r->xor_in[i])] = true;
+            }
+        }
+        for (int i = 0; i < nb_iargs; i++) {
+            TCGArg arg = op->args[nb_oargs + i];
+            bool *h;
+
+            if (!arg) {
+                continue;
+            }
+            h = &high[temp_idx(arg_temp(arg))];
+            if (op->opc == INDEX_op_mov && TCGOP_TYPE(op) == TCG_TYPE_I32) {
+                *h |= out_high;
+            } else if (!op_reads_low_half(op, i)) {
+                *h = true;
+            }
+        }
+    }
+#endif
+}
+
 /*
  * Guests with 64-bit registers extend the result of 32-bit arithmetic, and
  * then often use only the low half of it.  Let such uses take the value from
@@ -6001,6 +6104,7 @@ liveness_pass_1(TCGContext *s)
     TCGRegSet *prefs;
 
     s->has_addci = false;
+    s->has_extrl = false;
     prefs = tcg_malloc(sizeof(TCGRegSet) * nb_temps);
     for (int i = 0; i < nb_temps; ++i) {
         s->temps[i].state_ptr = prefs + i;
@@ -6346,6 +6450,9 @@ liveness_pass_1(TCGContext *s)
             }
             if (def->flags & TCG_OPF_CARRY_OUT) {
                 s->carry_live = false;
+            }
+            if (opc == INDEX_op_extrl_i64_i32) {
+                s->has_extrl = true;
             }
             if (opc == INDEX_op_addci) {
                 s->has_addci = true;
@@ -8421,9 +8528,48 @@ static void tcg_reg_alloc_cbranch(TCGContext *s, const TCGOp *op,
 static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op);
 
 /*
+ * The global that the output @ts of @op becomes a little later, possibly
+ * after another operation or two on it, or NULL.
+ */
+static TCGTemp *tcg_loop_output_global(const TCGOp *op, TCGTemp *ts)
+{
+    enum { MAX_DISTANCE = 6 };
+
+    for (int n = 0; n < MAX_DISTANCE && ts->kind == TEMP_EBB; n++) {
+        const TCGOpDef *def;
+        int in;
+
+        op = QTAILQ_NEXT(op, link);
+        if (!op || op->opc == INDEX_op_call) {
+            return NULL;
+        }
+        def = &tcg_op_defs[op->opc];
+        if (op->opc == INDEX_op_insn_start ||
+            (def->flags & (TCG_OPF_BB_END | TCG_OPF_COND_BRANCH |
+                           TCG_OPF_SIDE_EFFECTS))) {
+            return NULL;
+        }
+        for (in = 0; in < def->nb_iargs; in++) {
+            int i = def->nb_oargs + in;
+
+            if (arg_temp(op->args[i]) == ts && (op->life & (DEAD_ARG << i))) {
+                break;
+            }
+        }
+        if (in < def->nb_iargs) {
+            /* The last use: go on with what it computes. */
+            if (def->nb_oargs != 1) {
+                return NULL;
+            }
+            ts = arg_temp(op->args[0]);
+        }
+    }
+    return ts->kind == TEMP_GLOBAL ? ts : NULL;
+}
+
+/*
  * In a loop, put a new value of a global where the loop starts with it, to
- * have fewer moves at the end.  Look through a move that follows at once.
- * Return -1 if that register is not free.
+ * have fewer moves at the end.  Return -1 if that register is not free.
  */
 static int tcg_loop_output_reg(TCGContext *s, const TCGOp *op, TCGTemp *ts,
                                TCGRegSet regs)
@@ -8434,13 +8580,10 @@ static int tcg_loop_output_reg(TCGContext *s, const TCGOp *op, TCGTemp *ts,
         return -1;
     }
     if (ts->kind != TEMP_GLOBAL) {
-        const TCGOp *next = QTAILQ_NEXT(op, link);
-
-        if (!next || next->opc != INDEX_op_mov ||
-            arg_temp(next->args[1]) != ts || !(next->life & (DEAD_ARG << 1))) {
+        g = tcg_loop_output_global(op, ts);
+        if (!g) {
             return -1;
         }
-        g = arg_temp(next->args[0]);
     }
     for (int i = 0; i < s->nb_loop_regs; i++) {
         if (s->loop_regs[i].ts == g) {
@@ -8451,6 +8594,13 @@ static int tcg_loop_output_reg(TCGContext *s, const TCGOp *op, TCGTemp *ts,
                 return -1;
             }
             if (old && g != ts) {
+                const TCGOp *next = QTAILQ_NEXT(op, link);
+
+                if (next->opc != INDEX_op_mov ||
+                    arg_temp(next->args[0]) != g) {
+                    /* Something in between may need the old value. */
+                    return -1;
+                }
                 /* The move is about to replace this value. */
                 set_temp_val_nonreg(s, g, TEMP_VAL_DEAD);
             }
@@ -10566,6 +10716,9 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     if (ca_changes) {
         liveness_pass_1(s);
     }
+    if (s->has_extrl) {
+        extrl_low_only_pass(s);
+    }
 
     if (s->nb_indirects > 0) {
         if (unlikely(qemu_loglevel_mask(CPU_LOG_TB_OP_IND)
@@ -10655,7 +10808,8 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
              */
             if (TCG_TARGET_HAS_extr_i64_i32) {
                 TCGLifeData arg_life = op->life;
-                if (!IS_DEAD_ARG(0)) {
+                if (!IS_DEAD_ARG(0) &&
+                    !(TCGOP_FLAGS(op) & TCGOP_EXTRL_LOW_ONLY)) {
                     goto do_default;
                 }
             }
