@@ -9,7 +9,10 @@ T = {"sha512": ("verified_garbage", "hashes::sha512::tests::incremental"),
      "sha1": ("tests", "wycheproof::pbkdf2_sha1::pbkdf2_hmac_sha1_vectors"),
      "bp512": ("tests", "rfc7027::brainpoolp512r1_ecdsa::ecdsa_and_invalid_keys"),
      "sm4": ("tests", "draft_ribose_sm4::sm4_ecb::repeated_example_6_encrypt"),
-     "scrypt": ("tests", "rfc7914::rfc7914_vectors")}
+     "scrypt": ("tests", "rfc7914::rfc7914_vectors"),
+     "p521": ("tests", "wycheproof::ecdh_p521::ecdh_secp521r1_ecpoint_test"),
+     "x448": ("tests", "rfc7748::x448::iterated"),
+     "shsig": ("tests", "acvp::slhdsa_shake_128s::siggen")}
 Q = sys.argv[1].split(",")
 part = re.search(r"CPU part\s*: (\S+)", open("/proc/cpuinfo").read())[1]
 v3 = part == "0xd84"
@@ -34,7 +37,7 @@ for n in T:
     print(f"ONE {part} {n:9}", " ".join(f"{q} {min(res[n, q]):.2f} {min(res[n, q]) / min(res[n, Q[0]]):.3f}" for q in Q), flush=True)
 if v3 or sys.argv[2] in ("1", "2", "3", "4"):
     tot = {}
-    S = ["rel3", "main", "i1", "new"]
+    S = Q
     for r in range(3):
         for q in S if r % 2 == 0 else S[::-1]:
             tot.setdefault(q, []).append(sum(run(q, b, ["--test-threads", str(os.cpu_count())]) for b in ("tests", "verified_garbage")))
