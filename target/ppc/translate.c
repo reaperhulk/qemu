@@ -2676,6 +2676,14 @@ static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
         dest = (uint32_t) dest;
     }
     if (use_goto_tb(ctx, dest)) {
+        /*
+         * An insn that changes what selects a TB ends it, so the state at a
+         * jump to the start of the TB is that of its start.
+         */
+        if (dest == ctx->base.pc_first && !ctx->base.plugin_enabled &&
+            !ctx->pmu_insn_cnt) {
+            tcg_gen_loop_back();
+        }
         pmu_count_insns(ctx);
         tcg_gen_goto_tb(tb_slot_idx);
         tcg_gen_movi_tl(cpu_nip, dest & ~3);
