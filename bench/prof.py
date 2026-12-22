@@ -1,0 +1,66 @@
+"""Profile qemu-arm on the ARMv7 suite: CPU time per test, and perf samples by guest function and QEMU symbol."""
+import bisect, collections, concurrent.futures as cf, glob, os, re, resource, subprocess, sys
+part = re.search(r"CPU part\s*: (\S+)", open("/proc/cpuinfo").read())[1]
+ncpu = os.cpu_count()
+print("CPU part", part, "cores", ncpu, flush=True)
+Q = ["qemu/qemu-arm", "-L", "/usr/arm-linux-gnueabihf"]
+perf = (glob.glob("/usr/lib/linux-tools/*/perf") or ["perf"])[0]
+
+def cpu(args):
+    p = subprocess.Popen(Q + args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    out = p.stdout.read()
+    _, st, ru = os.wait4(p.pid, 0)
+    if st or "test result: ok" not in out:
+        print("FAIL", args, out[-800:], flush=True)
+    return ru.ru_utime + ru.ru_stime
+
+# 1. CPU time of each test alone, ncpu at a time.
+tests = []
+for b in ("tests", "verified_garbage"):
+    out = subprocess.run(Q + [f"guest/{b}", "--list", "--format", "terse"], capture_output=True, text=True).stdout
+    tests += [(b, l[:-6]) for l in out.splitlines() if l.endswith(": test")]
+with cf.ThreadPoolExecutor(ncpu) as ex:
+    t = dict(zip(tests, ex.map(lambda bt: cpu([f"guest/{bt[0]}", "--exact", bt[1], "--test-threads", "1"]), tests)))
+tot = sum(t.values())
+print(f"PERTEST {part} total {tot:.1f} s, {len(t)} tests", flush=True)
+for (b, n), s in sorted(t.items(), key=lambda x: -x[1])[:60]:
+    print(f"TEST {part} {s:7.2f} {100 * s / tot:5.1f}% {b} {n}")
+
+# 2. perf over the whole suite as CI runs it.
+syms = {}
+for b in ("tests", "verified_garbage"):
+    pg = subprocess.run(Q + ["-d", "page", "-D", f"/tmp/pg-{b}", f"guest/{b}", "--list"], capture_output=True)
+    entry = int(re.search(r"entry\s+0x([0-9a-f]+)", open(f"/tmp/pg-{b}").read())[1], 16)
+    hdr = subprocess.run(["arm-linux-gnueabihf-readelf", "-h", f"guest/{b}"], capture_output=True, text=True).stdout
+    bias = entry - int(re.search(r"Entry point address:\s+0x([0-9a-f]+)", hdr)[1], 16)
+    nm = subprocess.run(["arm-linux-gnueabihf-nm", "-n", "-C", "--defined-only", f"guest/{b}"], capture_output=True, text=True).stdout
+    s = [(int(l[:8], 16) + bias, l[11:]) for l in nm.splitlines() if l[9] in "tTwW"]
+    syms[b] = ([a for a, _ in s], [n for _, n in s])
+    subprocess.run([perf, "record", "-q", "-F", "1999", "-o", f"/tmp/p-{b}", "--"] + Q[:1] + ["-perfmap"] + Q[1:] + [f"guest/{b}", "--test-threads", str(ncpu)], capture_output=True)
+    rep = subprocess.run([perf, "report", "-i", f"/tmp/p-{b}", "--stdio", "--no-children", "--sort", "dso,sym", "-F", "overhead,dso,sym", "--percent-limit", "0"], capture_output=True, text=True).stdout
+    fn, cat, ins = collections.Counter(), collections.Counter(), collections.Counter()
+    for l in rep.splitlines():
+        m = re.match(r"\s*([\d.]+)%\s+(\S+)\s+\[.\]\s+(.*)", l)
+        if not m:
+            continue
+        pct, dso, sym = float(m[1]), m[2], m[3].strip()
+        g = re.match(r"guest-0x([0-9a-f]+)", sym)
+        if g:
+            pc = int(g[1], 16)
+            i = bisect.bisect_right(syms[b][0], pc) - 1
+            name = syms[b][1][i] if i >= 0 else "?"
+            fn[name] += pct
+            ins[(name, pc - syms[b][0][i] if i >= 0 else pc)] += pct
+            cat["translated code"] += pct
+        elif dso.startswith("[kernel"):
+            cat["kernel"] += pct
+        elif dso.startswith("perf-"):
+            cat["other jit"] += pct
+        else:
+            fn["QEMU " + sym] += pct
+            cat["QEMU"] += pct
+    print(f"PERF {part} {b}", " ".join(f"{k}={v:.1f}" for k, v in cat.most_common()), flush=True)
+    for k, v in fn.most_common(70):
+        print(f"FN {part} {b} {v:6.2f} {k[:150]}")
+    for (k, o), v in ins.most_common(80):
+        print(f"INS {part} {b} {v:6.2f} {k[:100]}+{o:#x}")

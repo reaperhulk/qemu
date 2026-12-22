@@ -1,0 +1,90 @@
+# Throwaway: profiles qemu-arm on GitHub's arm64 runners.
+name: prof arm64
+on:
+  push:
+    branches: [claude/bench-arm64]
+permissions:
+  contents: read
+concurrency:
+  group: prof-arm64
+  cancel-in-progress: true
+env:
+  QEMU_REF: 0d778de2eb6fc24d1d6cf4af0a52e6c2345f2b46
+jobs:
+  qemu:
+    if: contains(github.event.head_commit.message, '[prof]')
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "${{ env.QEMU_REF }}", persist-credentials: false}
+      - run: |
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends ninja-build libglib2.0-dev libpcre2-dev
+          mkdir build && cd build
+          ../configure --static --target-list=arm-linux-user --without-default-features --disable-system --disable-tools --disable-docs --disable-debug-info --disable-containers > configure.log || { tail -50 configure.log; exit 1; }
+          ninja qemu-arm && mkdir ../dist && cp qemu-arm ../dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: qemu, path: dist/, if-no-files-found: error, retention-days: 3}
+  guest:
+    if: contains(github.event.head_commit.message, '[prof]')
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      vg: ${{ steps.b.outputs.vg }}
+      wp: ${{ steps.b.outputs.wp }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: pyca/verified-garbage, path: vg, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: C2SP/wycheproof, path: wycheproof, persist-credentials: false}
+      - id: b
+        env:
+          CARGO_BUILD_TARGET: armv7-unknown-linux-gnueabihf
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+        run: |
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          rustup toolchain install stable --profile minimal --target "$CARGO_BUILD_TARGET" && rustup default stable
+          echo "vg=$(git -C vg rev-parse HEAD)" >> "$GITHUB_OUTPUT"; echo "wp=$(git -C wycheproof rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          cd vg && cargo test --locked --no-run --message-format=json > ../build.json; cd ..
+          mkdir guest
+          python3 - <<'P'
+          import json, subprocess
+          seen = {}
+          for l in open("build.json"):
+              j = json.loads(l) if l.startswith("{") else {}
+              if j.get("executable") and j["profile"]["test"]:
+                  seen.setdefault(j["target"]["name"], []).append(j["executable"])
+          print({k: len(v) for k, v in seen.items()})
+          for n in ("tests", "verified_garbage"):
+              assert len(seen[n]) == 1, seen[n]
+              subprocess.run(["arm-linux-gnueabihf-strip", "-g", "-o", "guest/" + n, seen[n][0]], check=True)
+          P
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: guest, path: guest/, if-no-files-found: error, retention-days: 3}
+  prof:
+    needs: [qemu, guest]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
+    env:
+      WYCHEPROOF_ROOT: ${{ github.workspace }}/wycheproof
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: b, sparse-checkout: bench, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: pyca/verified-garbage, ref: "${{ needs.guest.outputs.vg }}", path: vg, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {repository: C2SP/wycheproof, ref: "${{ needs.guest.outputs.wp }}", path: wycheproof, persist-credentials: false}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with: {path: vg/qemu, name: qemu}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with: {path: vg/guest, name: guest}
+      - run: |
+          sudo apt-get -qq update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends libc6-armhf-cross libgcc-s1-armhf-cross binutils-arm-linux-gnueabihf linux-tools-common "linux-tools-$(uname -r)" || sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends linux-tools-generic
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          cd vg && chmod +x qemu/* guest/* && python3 ../b/bench/prof.py > ../prof-${{ matrix.n }}.txt; tail -n 120 ../prof-${{ matrix.n }}.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: "prof-${{ matrix.n }}", path: "prof-${{ matrix.n }}.txt", retention-days: 3}
