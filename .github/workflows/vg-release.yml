@@ -89,6 +89,9 @@ jobs:
             ninja-build libglib2.0-dev libpcre2-dev $CROSS_PACKAGES
       # Tests are enabled only for tests/tcg, which the cross compilers
       # build; they do not change the emulators.
+      # --enable-attr: without it linux-user answers ENOSYS to every xattr
+      # syscall, which Python's shutil.copy2 does not tolerate. glibc has the
+      # functions, so it adds no dependency.
       - name: Configure
         env:
           TARGETS: ${{ matrix.targets }}
@@ -97,7 +100,8 @@ jobs:
           mkdir build
           cd build
           ../configure --static --target-list="$TARGETS" $OPTIONS \
-            --without-default-features --disable-system --disable-tools \
+            --without-default-features --enable-attr \
+            --disable-system --disable-tools \
             --disable-docs --disable-debug-info --disable-containers \
             --enable-tests \
             | tee configure.log
