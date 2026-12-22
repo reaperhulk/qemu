@@ -16,9 +16,13 @@ def cpu(args):
 
 # 1. CPU time of each test alone, ncpu at a time.
 tests = []
+for b in () if os.environ.get("NOTEST") else ("tests", "verified_garbage"):
+    pass
 for b in ("tests", "verified_garbage"):
     out = subprocess.run(Q + [f"guest/{b}", "--list", "--format", "terse"], capture_output=True, text=True).stdout
     tests += [(b, l[:-6]) for l in out.splitlines() if l.endswith(": test")]
+if os.environ.get("NOTEST"):
+    tests = tests[:ncpu]
 with cf.ThreadPoolExecutor(ncpu) as ex:
     t = dict(zip(tests, ex.map(lambda bt: cpu([f"guest/{bt[0]}", "--exact", bt[1], "--test-threads", "1"]), tests)))
 tot = sum(t.values())
@@ -37,13 +41,14 @@ for b in ("tests", "verified_garbage"):
     s = [(int(l[:8], 16) + bias, l[11:]) for l in nm.splitlines() if l[9] in "tTwW"]
     syms[b] = ([a for a, _ in s], [n for _, n in s])
     subprocess.run([perf, "record", "-q", "-F", "1999", "-o", f"/tmp/p-{b}", "--"] + Q[:1] + ["-perfmap"] + Q[1:] + [f"guest/{b}", "--test-threads", str(ncpu)], capture_output=True)
-    rep = subprocess.run([perf, "report", "-i", f"/tmp/p-{b}", "--stdio", "--no-children", "--sort", "dso,sym", "-F", "overhead,dso,sym", "--percent-limit", "0"], capture_output=True, text=True).stdout
+    rep = subprocess.run([perf, "report", "-i", f"/tmp/p-{b}", "--stdio", "--no-children", "--sort", "dso,sym", "-F", "overhead,dso,sym", "-t", "|", "--percent-limit", "0"], capture_output=True, text=True).stdout
+    print("RAW", "\nRAW ".join([l for l in rep.splitlines() if l and l[0] != "#"][:25]))
     fn, cat, ins = collections.Counter(), collections.Counter(), collections.Counter()
     for l in rep.splitlines():
-        m = re.match(r"\s*([\d.]+)%\s+(\S+)\s+\[.\]\s+(.*)", l)
-        if not m:
+        f = l.split("|")
+        if len(f) < 3 or not f[0].strip().endswith("%"):
             continue
-        pct, dso, sym = float(m[1]), m[2], m[3].strip()
+        pct, dso, sym = float(f[0].strip()[:-1]), f[1].strip(), re.sub(r"^\[.\]\s*", "", f[2].strip())
         g = re.match(r"guest-0x([0-9a-f]+)", sym)
         if g:
             pc = int(g[1], 16)
