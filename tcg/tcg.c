@@ -5129,9 +5129,22 @@ static void fold_inputs_pass(TCGContext *s)
             src = arg_temp(op->args[1]);
             if (src->kind != TEMP_CONST && type == TCG_TYPE_I32) {
                 src_opc = INDEX_op_add;
-            } else {
-                src = NULL;
+                break;
             }
+#ifdef TCG_TARGET_I32_ZERO_EXTENDED
+            /* A copy of a zero-extension is that zero-extension, too. */
+            if (src->kind != TEMP_CONST) {
+                FoldInfo *fi = &info[temp_idx(src)];
+
+                if (fi->src && fi->opc == INDEX_op_extu_i32_i64 &&
+                    info[temp_idx(fi->src)].gen == fi->src_gen) {
+                    src = fi->src;
+                    src_opc = INDEX_op_extu_i32_i64;
+                    break;
+                }
+            }
+#endif
+            src = NULL;
             break;
         case INDEX_op_mul:
             src = arg_temp(op->args[1]);
