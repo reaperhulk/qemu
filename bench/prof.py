@@ -34,26 +34,29 @@ for (b, n), s in sorted(t.items(), key=lambda x: -x[1])[:60]:
 syms = {}
 for b in ("tests", "verified_garbage"):
     pg = subprocess.run(Q + ["-d", "page", "-D", f"/tmp/pg-{b}", f"guest/{b}", "--list"], capture_output=True)
-    entry = int(re.search(r"entry\s+0x([0-9a-f]+)", open(f"/tmp/pg-{b}").read())[1], 16)
-    hdr = subprocess.run(["arm-linux-gnueabihf-readelf", "-h", f"guest/{b}"], capture_output=True, text=True).stdout
-    bias = entry - int(re.search(r"Entry point address:\s+0x([0-9a-f]+)", hdr)[1], 16)
+    sc = int(re.search(r"start_code\s+0x([0-9a-f]+)", open(f"/tmp/pg-{b}").read())[1], 16)
+    hdr = subprocess.run(["arm-linux-gnueabihf-readelf", "-lW", f"guest/{b}"], capture_output=True, text=True).stdout
+    v0 = min(int(m[1], 16) for m in re.finditer(r"LOAD\s+0x[0-9a-f]+ (0x[0-9a-f]+)", hdr))
+    bias = sc - (v0 & ~0xfff)
+    print("BIAS", b, hex(sc), hex(v0), hex(bias), flush=True)
     nm = subprocess.run(["arm-linux-gnueabihf-nm", "-n", "-C", "--defined-only", f"guest/{b}"], capture_output=True, text=True).stdout
     s = [(int(l[:8], 16) + bias, l[11:]) for l in nm.splitlines() if l[9] in "tTwW"]
     syms[b] = ([a for a, _ in s], [n for _, n in s])
     subprocess.run([perf, "record", "-q", "-F", "1999", "-o", f"/tmp/p-{b}", "--"] + Q[:1] + ["-perfmap"] + Q[1:] + [f"guest/{b}", "--test-threads", str(ncpu)], capture_output=True)
-    rep = subprocess.run([perf, "report", "-i", f"/tmp/p-{b}", "--stdio", "--no-children", "--sort", "dso,sym", "-F", "overhead,dso,sym", "-t", "|", "--percent-limit", "0"], capture_output=True, text=True).stdout
+    rep = subprocess.run([perf, "report", "-i", f"/tmp/p-{b}", "--stdio", "--no-children", "--sort", "dso,sym", "-F", "sample,dso,sym", "-t", "|", "--percent-limit", "0"], capture_output=True, text=True).stdout
     print("RAW", "\nRAW ".join([l for l in rep.splitlines() if l and l[0] != "#"][:25]))
     fn, cat, ins = collections.Counter(), collections.Counter(), collections.Counter()
     for l in rep.splitlines():
         f = l.split("|")
-        if len(f) < 3 or not f[0].strip().endswith("%"):
+        if len(f) < 3 or not f[0].strip().isdigit():
             continue
-        pct, dso, sym = float(f[0].strip()[:-1]), f[1].strip(), re.sub(r"^\[.\]\s*", "", f[2].strip())
+        pct, dso, sym = int(f[0].strip()), f[1].strip(), re.sub(r"^\[.\]\s*", "", f[2].strip())
         g = re.match(r"guest-0x([0-9a-f]+)", sym)
         if g:
             pc = int(g[1], 16)
             i = bisect.bisect_right(syms[b][0], pc) - 1
             name = syms[b][1][i] if i >= 0 else "?"
+            print(f"PC {b} {pc:#x} {pct}")
             fn[name] += pct
             ins[(name, pc - syms[b][0][i] if i >= 0 else pc)] += pct
             cat["translated code"] += pct
@@ -64,6 +67,10 @@ for b in ("tests", "verified_garbage"):
         else:
             fn["QEMU " + sym] += pct
             cat["QEMU"] += pct
+    allp = sum(cat.values()) / 100
+    for c in (fn, cat, ins):
+        for k in c:
+            c[k] /= allp
     print(f"PERF {part} {b}", " ".join(f"{k}={v:.1f}" for k, v in cat.most_common()), flush=True)
     for k, v in fn.most_common(70):
         print(f"FN {part} {b} {v:6.2f} {k[:150]}")
