@@ -24,6 +24,7 @@ tests += {
     'qemu_args': ['-cpu', 'rva23u64'],
   },
   'test-rotate-fuse.c': {},
+  'test-self-loop.c': {'cflags': ['-pthread']},
   'test-noc.S': {
     'cflags': ['-nostdlib'],
     'qemu_args': ['-cpu', 'rv64,c=false'],
