@@ -273,6 +273,27 @@ static bool gen_branch(DisasContext *ctx, arg_b *a, TCGCond cond)
     TCGv src2 = get_gpr(ctx, a->rs2, EXT_SIGN);
     target_ulong orig_pc_save = ctx->pc_save;
 
+#ifdef CONFIG_USER_ONLY
+    /*
+     * A branch back to the start of the TB: exit the loop on the inverse
+     * condition, so that the branch before the jump back is the loop exit.
+     */
+    if (get_xl(ctx) != MXL_RV128 &&
+        ctx->base.pc_next + a->imm == ctx->base.pc_first &&
+        gen_loop_ok(ctx) &&
+        (riscv_cpu_allow_16bit_insn(ctx->cfg_ptr, ctx->priv_ver,
+                                    ctx->misa_ext) || !(a->imm & 0x3))) {
+        tcg_gen_brcond_tl(tcg_invert_cond(cond), src1, src2, l);
+        gen_goto_tb(ctx, 0, a->imm);
+        ctx->pc_save = orig_pc_save;
+        gen_set_label(l); /* branch not taken */
+        gen_goto_tb(ctx, 1, ctx->cur_insn_len);
+        ctx->pc_save = -1;
+        ctx->base.is_jmp = DISAS_NORETURN;
+        return true;
+    }
+#endif
+
     if (get_xl(ctx) == MXL_RV128) {
         TCGv src1h = get_gprh(ctx, a->rs1);
         TCGv src2h = get_gprh(ctx, a->rs2);
