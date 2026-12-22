@@ -47,16 +47,20 @@ for b in ("tests", "verified_garbage"):
         m = re.search(r'openat\(.*?"([^"]+\.so[^"]*)".*= (\d+)$', l)
         if m:
             fds[m[2]] = m[1]
-        m = re.search(r"mmap2\(NULL,\d+,PROT_READ\|PROT_EXEC,[^,]*,(\d+),0\) = (0x[0-9a-f]+)", l) or re.search(r"mmap2\(NULL,\d+,PROT_READ[^,]*,[^,]*,(\d+),0\) = (0x[0-9a-f]+)", l)
+        m = re.search(r"mmap2\([^,]+,\d+,[^,]*PROT_EXEC[^,]*,[^,]*,(\d+),0\) = (0x[0-9a-f]+)", l)
         if m and m[1] in fds and fds[m[1]] not in seen:
             seen.add(fds[m[1]])
-            lib = fds[m[1]] if fds[m[1]].startswith("/") else "/usr/arm-linux-gnueabihf/" + fds[m[1]]
+            lib = "/usr/arm-linux-gnueabihf" + fds[m[1]]
             base = int(m[2], 16)
             print("LIB", b, hex(base), lib, flush=True)
             out = subprocess.run(["arm-linux-gnueabihf-nm", "-n", "-D", "--defined-only", lib], capture_output=True, text=True).stdout
             out += subprocess.run(["arm-linux-gnueabihf-nm", "-n", "--defined-only", lib], capture_output=True, text=True).stdout
             s += [(int(x[:8], 16) + base, x[11:] + " @" + os.path.basename(lib)) for x in out.splitlines() if len(x) > 11 and x[9] in "tTwWi"]
-    ld = re.search(r"start_brk.*", open(f"/tmp/pg-{b}").read())
+    rx = [int(m[1], 16) for m in re.finditer(r"^([0-9a-f]+)-[0-9a-f]+ [0-9a-f]+ r-x", open(f"/tmp/pg-{b}").read(), re.M)]
+    ldb = min(a for a in rx if a >= 0x40000000)
+    print("LIB", b, hex(ldb), "ld.so", flush=True)
+    out = subprocess.run(["arm-linux-gnueabihf-nm", "-n", "-D", "--defined-only", "/usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3"], capture_output=True, text=True).stdout
+    s += [(int(x[:8], 16) + ldb, x[11:] + " @ld.so") for x in out.splitlines() if len(x) > 11 and x[9] in "tTwWi"]
     s.sort()
     syms[b] = ([a for a, _ in s], [n for _, n in s])
     subprocess.run([perf, "record", "-q", "-F", "1999", "-o", f"/tmp/p-{b}", "--"] + Q[:1] + ["-perfmap"] + Q[1:] + [f"guest/{b}", "--test-threads", str(ncpu)], capture_output=True)
