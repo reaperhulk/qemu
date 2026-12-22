@@ -317,6 +317,12 @@ static void exit_tb(DisasContext *ctx)
     tcg_gen_exit_tb(NULL, 0);
 }
 
+static bool gen_loop_ok(DisasContext *ctx)
+{
+    return ctx->tb_state_kept && !ctx->fcfi_enabled &&
+           !ctx->base.plugin_enabled;
+}
+
 static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
                         target_long diff)
 {
@@ -328,6 +334,13 @@ static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
       */
     if (translator_use_goto_tb(&ctx->base, dest) &&
         !ctx->itrigger && !ctx->sdext_step) {
+        /*
+         * A jump to the start of the TB may stay within it if the state
+         * that selects a TB is still that of its start, see tb_state_kept.
+         */
+        if (dest == ctx->base.pc_first && gen_loop_ok(ctx)) {
+            tcg_gen_loop_back();
+        }
         /*
          * For pcrel, the pc must always be up-to-date on entry to
          * the linked TB, so that it can use simple additions for all

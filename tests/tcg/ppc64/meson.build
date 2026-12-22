@@ -33,6 +33,7 @@ tests += {
   '../ppc64/mtfsf.c': {},
   '../ppc64/non_signalling_xscv.c': {'cc_feat': 'power8'},
   '../ppc64/shift_const.c': {'cc_feat': 'power8'},
+  '../ppc64/self_loop.c': {'cflags': ['-pthread']},
   '../ppc64/signal_save_restore_xer.c': {},
   '../ppc64/store_cond.c': {},
   '../ppc64/test-aes.c': {},

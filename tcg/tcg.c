@@ -3818,13 +3818,31 @@ static inline void la_reset_pref(TCGTemp *ts)
         = (ts->state == TS_DEAD ? 0 : tcg_target_available_regs[ts->type]);
 }
 
+/*
+ * Between the branch that ends a loop and the jump back there may be moves of
+ * constants to globals, done only when the loop goes on, such as a register
+ * that notes the address of a taken branch.
+ */
+static bool op_is_loop_tail(const TCGOp *op)
+{
+    return op->opc == INDEX_op_mov &&
+           arg_temp(op->args[0])->kind == TEMP_GLOBAL &&
+           arg_temp(op->args[1])->kind == TEMP_CONST;
+}
+
 static bool op_is_loop_exit(const TCGOp *op)
 {
 #ifdef TCG_TARGET_HAS_loop_tb
-    const TCGOp *next = QTAILQ_NEXT(op, link);
+    const TCGOp *next;
 
-    return op->opc == INDEX_op_brcond &&
-           next && next->opc == INDEX_op_loop_back;
+    if (op->opc != INDEX_op_brcond) {
+        return false;
+    }
+    next = QTAILQ_NEXT(op, link);
+    while (next && op_is_loop_tail(next)) {
+        next = QTAILQ_NEXT(next, link);
+    }
+    return next && next->opc == INDEX_op_loop_back;
 #else
     return false;
 #endif
@@ -4644,8 +4662,7 @@ static void loop_pass(TCGContext *s)
         }
         if ((def->flags & (TCG_OPF_SIDE_EFFECTS | TCG_OPF_COND_BRANCH)) &&
             !op_lazy_globals(s, op, def) &&
-            !((def->flags & TCG_OPF_COND_BRANCH) &&
-              QTAILQ_NEXT(op, link) == back)) {
+            !((def->flags & TCG_OPF_COND_BRANCH) && op_is_loop_exit(op))) {
             needs_env = true;
         }
         for (i = 0; i < def->nb_oargs; i++) {
@@ -8684,6 +8701,10 @@ static void tcg_reg_alloc_loop_back(TCGContext *s, const TCGOp *op)
     /* The end of the loop. */
     if (s->loop_exit) {
         const TCGOp *brcond = QTAILQ_PREV(op, link);
+
+        while (op_is_loop_tail(brcond)) {
+            brcond = QTAILQ_PREV(brcond, link);
+        }
 
         tcg_out_label(s, arg_label(brcond->args[3]));
         for (int i = 0; i < s->nb_loop_regs; i++) {
