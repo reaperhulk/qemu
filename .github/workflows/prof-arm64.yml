@@ -68,7 +68,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6]
+        n: [1, 2]
     env:
       WYCHEPROOF_ROOT: ${{ github.workspace }}/wycheproof
       NOTEST: 1

@@ -32,6 +32,8 @@ for (b, n), s in sorted(t.items(), key=lambda x: -x[1])[:60]:
 
 # 2. perf over the whole suite as CI runs it.
 syms = {}
+LDB = {}
+HOT = collections.Counter()
 for b in ("tests", "verified_garbage"):
     pg = subprocess.run(Q + ["-d", "page", "-D", f"/tmp/pg-{b}", f"guest/{b}", "--list"], capture_output=True)
     sc = int(re.search(r"start_code\s+0x([0-9a-f]+)", open(f"/tmp/pg-{b}").read())[1], 16)
@@ -59,7 +61,9 @@ for b in ("tests", "verified_garbage"):
     rx = [int(m[1], 16) for m in re.finditer(r"^([0-9a-f]+)-[0-9a-f]+ [0-9a-f]+ r-x", open(f"/tmp/pg-{b}").read(), re.M)]
     ldb = min(a for a in rx if a >= 0x40000000)
     print("LIB", b, hex(ldb), "ld.so", flush=True)
-    out = subprocess.run(["arm-linux-gnueabihf-nm", "-n", "-D", "--defined-only", "/usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3"], capture_output=True, text=True).stdout
+    out = subprocess.run(["arm-linux-gnueabihf-nm", "-n", "--defined-only", "/usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3"], capture_output=True, text=True).stdout
+    out += subprocess.run(["arm-linux-gnueabihf-nm", "-n", "-D", "--defined-only", "/usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3"], capture_output=True, text=True).stdout
+    LDB[b] = ldb
     s += [(int(x[:8], 16) + ldb, x[11:] + " @ld.so") for x in out.splitlines() if len(x) > 11 and x[9] in "tTwWi"]
     s.sort()
     syms[b] = ([a for a, _ in s], [n for _, n in s])
@@ -78,6 +82,7 @@ for b in ("tests", "verified_garbage"):
             i = bisect.bisect_right(syms[b][0], pc) - 1
             name = syms[b][1][i] if i >= 0 else "?"
             print(f"PC {b} {pc:#x} {pct}")
+            HOT[(b, pc)] += pct
             fn[name] += pct
             ins[(name, pc - syms[b][0][i] if i >= 0 else pc)] += pct
             cat["translated code"] += pct
@@ -97,3 +102,11 @@ for b in ("tests", "verified_garbage"):
         print(f"FN {part} {b} {v:6.2f} {k[:150]}")
     for (k, o), v in ins.most_common(80):
         print(f"INS {part} {b} {v:6.2f} {k[:100]}+{o:#x}")
+
+
+ld = "/usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3"
+tot = sum(HOT.values())
+for (b, pc), n in HOT.most_common(400):
+    if LDB[b] <= pc < LDB[b] + 0x40000 and n > tot / 2000:
+        print(f"LDHOT {b} {pc - LDB[b]:#x} {100 * n / tot:.2f}%")
+print(subprocess.run(["arm-linux-gnueabihf-objdump", "-d", "--start-address=0x9000", "--stop-address=0xb000", ld], capture_output=True, text=True).stdout)
