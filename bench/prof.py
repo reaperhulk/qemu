@@ -41,6 +41,23 @@ for b in ("tests", "verified_garbage"):
     print("BIAS", b, hex(sc), hex(v0), hex(bias), flush=True)
     nm = subprocess.run(["arm-linux-gnueabihf-nm", "-n", "-C", "--defined-only", f"guest/{b}"], capture_output=True, text=True).stdout
     s = [(int(l[:8], 16) + bias, l[11:]) for l in nm.splitlines() if l[9] in "tTwW"]
+    st = subprocess.run(Q[:1] + ["-strace"] + Q[1:] + [f"guest/{b}", "--list"], capture_output=True, text=True).stderr
+    fds, seen = {}, set()
+    for l in st.splitlines():
+        m = re.search(r'openat\(.*?"([^"]+\.so[^"]*)".*= (\d+)$', l)
+        if m:
+            fds[m[2]] = m[1]
+        m = re.search(r"mmap2\(NULL,\d+,PROT_READ\|PROT_EXEC,[^,]*,(\d+),0\) = (0x[0-9a-f]+)", l) or re.search(r"mmap2\(NULL,\d+,PROT_READ[^,]*,[^,]*,(\d+),0\) = (0x[0-9a-f]+)", l)
+        if m and m[1] in fds and fds[m[1]] not in seen:
+            seen.add(fds[m[1]])
+            lib = fds[m[1]] if fds[m[1]].startswith("/") else "/usr/arm-linux-gnueabihf/" + fds[m[1]]
+            base = int(m[2], 16)
+            print("LIB", b, hex(base), lib, flush=True)
+            out = subprocess.run(["arm-linux-gnueabihf-nm", "-n", "-D", "--defined-only", lib], capture_output=True, text=True).stdout
+            out += subprocess.run(["arm-linux-gnueabihf-nm", "-n", "--defined-only", lib], capture_output=True, text=True).stdout
+            s += [(int(x[:8], 16) + base, x[11:] + " @" + os.path.basename(lib)) for x in out.splitlines() if len(x) > 11 and x[9] in "tTwWi"]
+    ld = re.search(r"start_brk.*", open(f"/tmp/pg-{b}").read())
+    s.sort()
     syms[b] = ([a for a, _ in s], [n for _, n in s])
     subprocess.run([perf, "record", "-q", "-F", "1999", "-o", f"/tmp/p-{b}", "--"] + Q[:1] + ["-perfmap"] + Q[1:] + [f"guest/{b}", "--test-threads", str(ncpu)], capture_output=True)
     rep = subprocess.run([perf, "report", "-i", f"/tmp/p-{b}", "--stdio", "--no-children", "--sort", "dso,sym", "-F", "sample,dso,sym", "-t", "|", "--percent-limit", "0"], capture_output=True, text=True).stdout
