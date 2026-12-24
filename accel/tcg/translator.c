@@ -22,6 +22,10 @@
 #include "tcg/tcg-op-common.h"
 #include "tcg/tcg-temp-internal.h"
 #include "internal-common.h"
+#ifdef CONFIG_USER_ONLY
+#include "exec/page-protection.h"
+#include "user/page-protection.h"
+#endif
 #include "disas/disas.h"
 #include "tb-internal.h"
 #include "tb-jmp-cache.h"
@@ -113,6 +117,31 @@ static void gen_tb_end(const TranslationBlock *tb, uint32_t cflags,
 bool translator_is_same_page(const DisasContextBase *db, vaddr addr)
 {
     return ((addr ^ db->pc_first) & TARGET_PAGE_MASK) == 0;
+}
+
+vaddr translator_last_page(const DisasContextBase *db)
+{
+    vaddr first = db->pc_first & TARGET_PAGE_MASK;
+#ifdef CONFIG_USER_ONLY
+    vaddr next = first + TARGET_PAGE_SIZE;
+    const int need = PAGE_VALID | PAGE_EXEC;
+
+    /*
+     * Fetching from the next page cannot fault if it is mapped and
+     * executable now: the mmap lock is held while the TB is translated.
+     * A later change of that page (a write, mprotect, munmap) invalidates
+     * the TB, as it does for the first page, because the TB's range of
+     * addresses and its write-protected pages are those it was translated
+     * from.  If the page is not executable, the TB ends before it, so that
+     * the fault is raised by a TB that starts at the instruction which
+     * reaches it.
+     */
+    if (next > first && !(tb_cflags(db->tb) & CF_PCREL) &&
+        (page_get_flags(next) & need) == need) {
+        return next;
+    }
+#endif
+    return first;
 }
 
 /*

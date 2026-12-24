@@ -93,10 +93,16 @@ void cpu_loop(CPUPPCState *env)
                       "Aborting\n");
             break;
         case POWERPC_EXCP_DSI:      /* Data storage exception                */
-        case POWERPC_EXCP_ISI:      /* Instruction storage exception         */
             /* FIXME: handle maperr in ppc_cpu_record_sigsegv. */
             force_sig_fault(TARGET_SIGSEGV, TARGET_SEGV_MAPERR,
                             env->spr[SPR_DAR]);
+            break;
+        case POWERPC_EXCP_ISI:      /* Instruction storage exception         */
+            /*
+             * The address is that of the insn, as the kernel reports it:
+             * DAR is only set by a data storage exception.
+             */
+            force_sig_fault(TARGET_SIGSEGV, TARGET_SEGV_MAPERR, env->nip);
             break;
         case POWERPC_EXCP_EXTERNAL: /* External input                        */
             cpu_abort(cs, "External interrupt while in user mode. "

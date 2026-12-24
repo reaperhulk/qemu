@@ -57,6 +57,10 @@ typedef struct DisasContext {
      * longer possible.
      */
     vaddr pc_save;
+    /*
+     * The start of the last page this TB may take instructions from:
+     * translator_last_page().
+     */
     vaddr page_start;
     uint32_t insn;
     /*

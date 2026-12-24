@@ -120,7 +120,7 @@ typedef struct TCGPool {
 #define TCG_POOL_CHUNK_SIZE 32768
 
 #define TCG_MAX_TEMPS 2048
-#define TCG_MAX_INSNS 512
+#define TCG_MAX_INSNS 1024
 
 /* when the size of the arguments of a called function is smaller than
    this value, they are statically allocated in the TB stack frame */
@@ -785,14 +785,15 @@ static inline TCGOp *tcg_last_op(void)
 /* Test for whether to terminate the TB for using too many opcodes.  */
 static inline bool tcg_op_buf_full(void)
 {
-    /* This is not a hard limit, it merely stops translation when
-     * we have produced "enough" opcodes.  We want to limit TB size
-     * such that a RISC host can reasonably use a 16-bit signed
-     * branch within the TB.  We also need to be mindful of the
-     * 16-bit unsigned offsets, TranslationBlock.jmp_reset_offset[]
-     * and TCGContext.gen_insn_end_off[].
+    /*
+     * This is not a hard limit, it merely stops translation when
+     * we have produced "enough" opcodes.  A TB whose code is too large,
+     * for the 16-bit unsigned offsets TranslationBlock.jmp_reset_offset[]
+     * and TCGContext.gen_insn_end_off[] or for a branch of the host
+     * within it, is translated again with half as many insns, so this
+     * should be small enough for that to be rare.
      */
-    return tcg_ctx->nb_ops >= 4000;
+    return tcg_ctx->nb_ops >= 8000;
 }
 
 /* pool based memory allocation */
