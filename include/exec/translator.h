@@ -165,6 +165,16 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 bool translator_use_goto_tb(DisasContextBase *db, vaddr dest);
 
 /**
+ * translator_last_page
+ * @db: Disassembly context
+ *
+ * Return the address of the last page that this TB may take instructions
+ * from: the page it starts in, or in user-only mode the page after it
+ * when that one is mapped and executable.
+ */
+vaddr translator_last_page(const DisasContextBase *db);
+
+/**
  * translator_lookup_and_goto_ptr_same_state
  * @db: Disassembly context
  * @pc: the next guest pc, already stored in env

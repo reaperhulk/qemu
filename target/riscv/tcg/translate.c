@@ -57,6 +57,8 @@ typedef enum {
 
 typedef struct DisasContext {
     DisasContextBase base;
+    /* The last page this TB may take instructions from. */
+    vaddr page_last;
     target_ulong cur_insn_len;
     target_ulong pc_save;
     uint32_t priv_ver;
@@ -1388,6 +1390,7 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     uint64_t ext_tb_flags = ctx->base.tb->cs_base;
 
     ctx->pc_save = ctx->base.pc_first;
+    ctx->page_last = translator_last_page(&ctx->base);
     ctx->tb_state_kept = true;
     ctx->priv = FIELD_EX32(tb_flags, TB_FLAGS, PRIV);
     ctx->mem_idx = FIELD_EX32(tb_flags, TB_FLAGS, MEM_IDX);
@@ -1475,12 +1478,15 @@ static void riscv_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         ctx->base.is_jmp = DISAS_NORETURN;
     }
 
-    /* Only the first insn within a TB is allowed to cross a page boundary. */
+    /*
+     * Only the first insn within a TB is allowed to cross the boundary
+     * after the last page that the TB may take instructions from.
+     */
     if (ctx->base.is_jmp == DISAS_NEXT) {
         if (ctx->itrigger || ctx->sdext_step ||
-            !translator_is_same_page(&ctx->base, ctx->base.pc_next)) {
+            (int64_t)(ctx->base.pc_next - ctx->page_last) >= TARGET_PAGE_SIZE) {
             ctx->base.is_jmp = DISAS_TOO_MANY;
-        } else {
+        } else if (ctx->base.pc_next >= ctx->page_last) {
             unsigned page_ofs = ctx->base.pc_next & ~TARGET_PAGE_MASK;
 
             if (page_ofs > TARGET_PAGE_SIZE - MAX_INSN_LEN) {
@@ -1489,7 +1495,8 @@ static void riscv_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
                                         MO_LE);
                 int len = insn_len(next_insn);
 
-                if (!translator_is_same_page(&ctx->base, ctx->base.pc_next + len - 1)) {
+                if ((int64_t)(ctx->base.pc_next + len - 1 - ctx->page_last)
+                    >= TARGET_PAGE_SIZE) {
                     ctx->base.is_jmp = DISAS_TOO_MANY;
                 }
             }

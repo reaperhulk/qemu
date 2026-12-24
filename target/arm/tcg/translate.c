@@ -6330,7 +6330,8 @@ static bool thumb_insn_is_16bit(DisasContext *s, uint32_t pc, uint32_t insn)
         return false;
     }
 
-    if ((insn >> 11) == 0x1e && pc - s->page_start < TARGET_PAGE_SIZE - 3) {
+    if ((insn >> 11) == 0x1e &&
+        (int64_t)(pc - s->page_start) < TARGET_PAGE_SIZE - 3) {
         /* 0b1111_0xxx_xxxx_xxxx : BL/BLX prefix, and the suffix
          * is not on the next page; we merge this into a 32-bit
          * insn.
@@ -6580,7 +6581,7 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     dc->pstate_ss = EX_TBFLAG_ANY(tb_flags, PSTATE__SS);
     dc->is_ldex = false;
 
-    dc->page_start = dc->base.pc_first & TARGET_PAGE_MASK;
+    dc->page_start = translator_last_page(&dc->base);
 
     /* If architectural single step active, limit to 1.  */
     if (dc->ss_active) {
@@ -6588,9 +6589,9 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     }
 
     /* ARM is a fixed-length ISA.  Bound the number of insns to execute
-       to those left on the page.  */
+       to those left on the page, or on it and the next (page_start).  */
     if (!dc->thumb) {
-        int bound = -(dc->base.pc_first | TARGET_PAGE_MASK) / 4;
+        int bound = (dc->page_start + TARGET_PAGE_SIZE - dc->base.pc_first) / 4;
         dc->base.max_insns = MIN(dc->base.max_insns, bound);
     }
 }
@@ -6930,8 +6931,9 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
      * but isn't very efficient).
      */
     if (dc->base.is_jmp == DISAS_NEXT
-        && (dc->base.pc_next - dc->page_start >= TARGET_PAGE_SIZE
-            || (dc->base.pc_next - dc->page_start >= TARGET_PAGE_SIZE - 3
+        && ((int64_t)(dc->base.pc_next - dc->page_start) >= TARGET_PAGE_SIZE
+            || ((int64_t)(dc->base.pc_next - dc->page_start)
+                >= TARGET_PAGE_SIZE - 3
                 && insn_crosses_page(env, dc)))) {
         dc->base.is_jmp = DISAS_TOO_MANY;
     }

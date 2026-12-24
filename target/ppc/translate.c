@@ -168,6 +168,8 @@ void ppc_translate_init(void)
 /* internal defines */
 struct DisasContext {
     DisasContextBase base;
+    /* The last page this TB may take instructions from. */
+    vaddr page_last;
     target_ulong cia;  /* current instruction address */
     uint32_t opcode;
     /* Routine used to access memory */
@@ -5024,6 +5026,7 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     uint32_t hflags = ctx->base.tb->flags;
 
     ctx->spr_cb = env->spr_cb;
+    ctx->page_last = translator_last_page(&ctx->base);
     ctx->pr = (hflags >> HFLAGS_PR) & 1;
     ctx->mem_idx = (hflags >> HFLAGS_DMMU_IDX) & 7;
     ctx->dr = (hflags >> HFLAGS_DR) & 1;
@@ -5123,8 +5126,15 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         gen_invalid(ctx);
     }
 
-    /* End the TB when crossing a page boundary. */
-    if (ctx->base.is_jmp == DISAS_NEXT && !(pc & ~TARGET_PAGE_MASK)) {
+    /*
+     * End the TB when crossing a page boundary, unless it may run on into
+     * the next page; there, before the last word of the page, which may be
+     * the prefix of an instruction that ends in a third page.
+     */
+    if (ctx->base.is_jmp == DISAS_NEXT &&
+        ((int64_t)(pc - ctx->page_last) >= TARGET_PAGE_SIZE ||
+         (pc - ctx->page_last == TARGET_PAGE_SIZE - 4 &&
+          !translator_is_same_page(&ctx->base, pc)))) {
         ctx->base.is_jmp = DISAS_TOO_MANY;
     }
 }
