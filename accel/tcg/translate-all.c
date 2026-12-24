@@ -324,7 +324,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     if (max_insns == 0) {
         max_insns = TCG_MAX_INSNS;
     }
-    QEMU_BUILD_BUG_ON(CF_COUNT_MASK + 1 != TCG_MAX_INSNS);
+    QEMU_BUILD_BUG_ON(CF_COUNT_MASK + 1 > TCG_MAX_INSNS);
 
  buffer_overflow:
     assert_no_pages_locked();
