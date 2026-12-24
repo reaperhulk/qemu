@@ -44,11 +44,6 @@
 #define INSN_RET       0x4e800020u
 #define UC_REG0(uc)    ((uc)->uc_mcontext.gp_regs[3])
 #define UC_PC(uc)      ((uc)->uc_mcontext.gp_regs[PT_NIP])
-/*
- * qemu-ppc64le reports a fault on fetching an instruction with the address
- * of the last data fault, so that address is not checked here.
- */
-#define FETCH_ADDR_UNRELIABLE 1
 
 #elif defined(__arm__)
 
@@ -68,10 +63,6 @@ int main(void)
     return 0;
 }
 #else
-
-#ifndef FETCH_ADDR_UNRELIABLE
-#define FETCH_ADDR_UNRELIABLE 0
-#endif
 
 #ifndef HAVE_SHORT
 #define HAVE_SHORT 0
@@ -164,9 +155,7 @@ static void expect_fault(const char *what, uint8_t *code, void *arg,
     check(what, sig_no, SIGSEGV);
     check(what, sig_pc, (unsigned long)pc);
     check(what, sig_reg0, 1000 + at);
-    if (addr == arg || !FETCH_ADDR_UNRELIABLE) {
-        check(what, sig_addr, (unsigned long)addr);
-    }
+    check(what, sig_addr, (unsigned long)addr);
 }
 
 static void test_shift(int shift)
