@@ -5,7 +5,9 @@
  * In user mode both are one 64-bit host access at any address that is a
  * multiple of 4.  Check the values at addresses that are 0 and 4 mod 8, the
  * registers and the address at each fault, that a load which faults changes
- * neither register, and that an access to a doubleword is atomic.
+ * neither register, that an access to an 8-aligned doubleword is atomic, and
+ * that at an address that is 4 mod 8 each word is: within a cache line, across
+ * two, and across two pages.
  */
 #include <assert.h>
 #include <pthread.h>
@@ -228,6 +230,95 @@ static void test_atomic(void)
     CHECK("torn doublewords", torn, 0);
 }
 
+/*
+ * At an address that is 4 mod 8 only each word is atomic.  The host access
+ * is still one of 8 bytes, which may cross a cache line or a page, so check
+ * that no reader sees a word made of two values, against a writer and with
+ * a reader that use either LDRD and STRD or single words.  Every byte of a
+ * word that the writer stores is the same.
+ */
+static uint8_t *word_ptr;
+static int word_writer_strd;
+
+static uint32_t load_word(const void *p)
+{
+    uint32_t r;
+
+    asm volatile("ldr %0, [%1]" : "=&r"(r) : "r"(p) : "memory");
+    return r;
+}
+
+static void store_word(void *p, uint32_t v)
+{
+    asm volatile("str %0, [%1]" : : "r"(v), "r"(p) : "memory");
+}
+
+static void *word_writer(void *arg)
+{
+    uint32_t i = 0;
+
+    while (!stop) {
+        uint32_t lo = 0x01010101 * (i & 0xff);
+        uint32_t hi = 0x01010101 * ((i * 7 + 3) & 0xff);
+
+        if (word_writer_strd) {
+            store(word_ptr, lo, hi);
+        } else {
+            store_word(word_ptr, lo);
+            store_word(word_ptr + 4, hi);
+        }
+        i++;
+    }
+    return NULL;
+}
+
+static int word_is_torn(uint32_t w)
+{
+    return w != 0x01010101 * (w & 0xff);
+}
+
+static void test_word_atomic(void)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    uint8_t *m = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    /* Within a cache line, across two, and across two pages. */
+    const long ofs[] = { 4, 60, page - 4 };
+
+    assert(m != MAP_FAILED);
+    for (int o = 0; o < 3; o++) {
+        /* 1: STR and LDRD, 2: STRD and LDR, 3: STRD and LDRD. */
+        for (int mode = 1; mode < 4; mode++) {
+            pthread_t th;
+            int torn = 0;
+
+            word_ptr = m + ofs[o];
+            word_writer_strd = mode & 2;
+            stop = 0;
+            store(word_ptr, 0, 0);
+            assert(pthread_create(&th, NULL, word_writer, NULL) == 0);
+            for (int i = 0; i < 3000000; i++) {
+                uint32_t lo, hi;
+
+                if (mode & 1) {
+                    load(word_ptr, &lo, &hi);
+                } else {
+                    lo = load_word(word_ptr);
+                    hi = load_word(word_ptr + 4);
+                }
+                torn += word_is_torn(lo) + word_is_torn(hi);
+            }
+            stop = 1;
+            pthread_join(th, NULL);
+            if (torn) {
+                printf("offset %ld, mode %d:\n", ofs[o], mode);
+            }
+            CHECK("torn words", torn, 0);
+        }
+    }
+    assert(munmap(m, 2 * page) == 0);
+}
+
 int main(void)
 {
     struct sigaction sa = {
@@ -241,6 +332,7 @@ int main(void)
     test_values();
     test_faults();
     test_atomic();
+    test_word_atomic();
 
     if (errors) {
         printf("%d errors\n", errors);
