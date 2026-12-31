@@ -3945,7 +3945,9 @@ static void do_ldrd_load(DisasContext *s, TCGv_i32 addr, int rt, int rt2)
      * LDRD is required to be an atomic 64-bit access if the
      * address is 8-aligned, two atomic 32-bit accesses if
      * it's only 4-aligned, and to give an alignment fault
-     * if it's not 4-aligned. This is MO_ALIGN_4 | MO_ATOM_SUBALIGN.
+     * if it's not 4-aligned. This is MO_ALIGN_4 | MO_ATOM_SUBALIGN,
+     * which system mode uses. User mode gets the same from
+     * MO_ALIGN_4 | MO_ATOM_IFALIGN_PAIR: see MO_ATOM_LDRD.
      * Rt is always the word from the lower address, and Rt2 the
      * data from the higher address, regardless of endianness.
      * So (like gen_load_exclusive) we avoid gen_aa32_ld_i64()
@@ -3953,10 +3955,9 @@ static void do_ldrd_load(DisasContext *s, TCGv_i32 addr, int rt, int rt2)
      * using MO_BE if appropriate and then split the two halves.
      *
      * For M-profile, and for A-profile before LPAE, the 64-bit
-     * atomicity is not required. We could model that using
-     * the looser MO_ATOM_IFALIGN_PAIR, but providing a higher
-     * level of atomicity than required is harmless (we would not
-     * currently generate better code for IFALIGN_PAIR here).
+     * atomicity is not required, but providing a higher level of
+     * atomicity than required is harmless, so we do not look at
+     * the profile.
      *
      * This also gives us the correct behaviour of not updating
      * rt if the load of rt2 faults; this is required for cases
@@ -4012,6 +4013,8 @@ static void do_strd_store(DisasContext *s, TCGv_i32 addr, int rt, int rt2)
      * so we don't get its SCTLR_B check, and instead do a 64-bit access
      * using MO_BE if appropriate, using a value constructed
      * by putting the two halves together in the right order.
+     *
+     * This is MO_ALIGN_4 | MO_ATOM_LDRD, as for LDRD.
      *
      * As with LDRD, the 64-bit atomicity is not required for
      * M-profile, or for A-profile before LPAE, and we provide
