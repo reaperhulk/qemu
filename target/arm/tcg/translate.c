@@ -3918,6 +3918,27 @@ static bool op_store_rr(DisasContext *s, arg_ldst_rr *a,
     return true;
 }
 
+/*
+ * The atomicity of LDRD and STRD, which do_ldrd_load() describes.
+ *
+ * MO_ATOM_SUBALIGN makes TCG's backends require an alignment of 8 for the
+ * inline access, so an address that is 4 mod 8 calls the slow path helper.
+ * Code from GCC, which merges two adjacent word accesses into an LDRD or
+ * STRD, does that for about half of them, and an access that may call a
+ * helper also keeps the guest registers out of host registers.
+ *
+ * In user mode the inline access is one 64-bit host instruction whatever
+ * the address is.  It is atomic if the address is 8-aligned, and otherwise
+ * each aligned half is, which is what MO_ATOM_IFALIGN_PAIR lets the backends
+ * rely on already.  So ask for that: the generated access then gives what
+ * LDRD and STRD need, with only the alignment fault left out of line.
+ */
+#ifdef CONFIG_USER_ONLY
+#define MO_ATOM_LDRD  MO_ATOM_IFALIGN_PAIR
+#else
+#define MO_ATOM_LDRD  MO_ATOM_SUBALIGN
+#endif
+
 static void do_ldrd_load(DisasContext *s, TCGv_i32 addr, int rt, int rt2)
 {
     /*
@@ -3942,7 +3963,7 @@ static void do_ldrd_load(DisasContext *s, TCGv_i32 addr, int rt, int rt2)
      * like "ldrd r2, r3, [r2]" where rt is also the base register.
      */
     int mem_idx = get_mem_index(s);
-    MemOp opc = MO_64 | MO_ALIGN_4 | MO_ATOM_SUBALIGN | s->be_data;
+    MemOp opc = MO_64 | MO_ALIGN_4 | MO_ATOM_LDRD | s->be_data;
     TCGv_va taddr = gen_aa32_addr(s, addr, opc);
     TCGv_i64 t64 = tcg_temp_new_i64();
     TCGv_i32 tmp = tcg_temp_new_i32();
@@ -3997,7 +4018,7 @@ static void do_strd_store(DisasContext *s, TCGv_i32 addr, int rt, int rt2)
      * the higher guarantee always for simplicity.
      */
     int mem_idx = get_mem_index(s);
-    MemOp opc = MO_64 | MO_ALIGN_4 | MO_ATOM_SUBALIGN | s->be_data;
+    MemOp opc = MO_64 | MO_ALIGN_4 | MO_ATOM_LDRD | s->be_data;
     TCGv_va taddr = gen_aa32_addr(s, addr, opc);
     TCGv_i32 t1 = load_reg(s, rt);
     TCGv_i32 t2 = load_reg(s, rt2);

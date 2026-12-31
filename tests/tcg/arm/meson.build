@@ -46,6 +46,7 @@ tests += {
   'self-loop.c': {'cflags': ['-marm', '-march=armv7-a', '-mfpu=neon', '-pthread']},
   'subs-flags.c': {'cflags': ['-marm', '-march=armv7-a', '-mfpu=neon']},
   'umaal-high.c': {'cflags': ['-marm', '-march=armv7-a', '-mfpu=neon']},
+  'ldrd-strd.c': {'cflags': ['-marm', '-march=armv7-a', '-mfpu=neon', '-pthread']},
 }
 
 # Vector SHA1
