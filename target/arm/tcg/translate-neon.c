@@ -1792,20 +1792,21 @@ static bool trans_VABAL_U_3d(DisasContext *s, arg_3diff *a)
 
 static void gen_mull_s32(TCGv_i64 rd, TCGv_i32 rn, TCGv_i32 rm)
 {
-    TCGv_i32 lo = tcg_temp_new_i32();
-    TCGv_i32 hi = tcg_temp_new_i32();
+    TCGv_i64 t = tcg_temp_new_i64();
 
-    tcg_gen_muls2_i32(lo, hi, rn, rm);
-    tcg_gen_concat_i32_i64(rd, lo, hi);
+    /* One 64-bit multiply, not a 32-bit one with its halves put together. */
+    tcg_gen_ext_i32_i64(rd, rn);
+    tcg_gen_ext_i32_i64(t, rm);
+    tcg_gen_mul_i64(rd, rd, t);
 }
 
 static void gen_mull_u32(TCGv_i64 rd, TCGv_i32 rn, TCGv_i32 rm)
 {
-    TCGv_i32 lo = tcg_temp_new_i32();
-    TCGv_i32 hi = tcg_temp_new_i32();
+    TCGv_i64 t = tcg_temp_new_i64();
 
-    tcg_gen_mulu2_i32(lo, hi, rn, rm);
-    tcg_gen_concat_i32_i64(rd, lo, hi);
+    tcg_gen_extu_i32_i64(rd, rn);
+    tcg_gen_extu_i32_i64(t, rm);
+    tcg_gen_mul_i64(rd, rd, t);
 }
 
 static bool trans_VMULL_S_3d(DisasContext *s, arg_3diff *a)
