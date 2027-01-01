@@ -1792,20 +1792,21 @@ static bool trans_VABAL_U_3d(DisasContext *s, arg_3diff *a)
 
 static void gen_mull_s32(TCGv_i64 rd, TCGv_i32 rn, TCGv_i32 rm)
 {
-    TCGv_i32 lo = tcg_temp_new_i32();
-    TCGv_i32 hi = tcg_temp_new_i32();
+    TCGv_i64 t = tcg_temp_new_i64();
 
-    tcg_gen_muls2_i32(lo, hi, rn, rm);
-    tcg_gen_concat_i32_i64(rd, lo, hi);
+    /* One 64-bit multiply, not a 32-bit one with its halves put together. */
+    tcg_gen_ext_i32_i64(rd, rn);
+    tcg_gen_ext_i32_i64(t, rm);
+    tcg_gen_mul_i64(rd, rd, t);
 }
 
 static void gen_mull_u32(TCGv_i64 rd, TCGv_i32 rn, TCGv_i32 rm)
 {
-    TCGv_i32 lo = tcg_temp_new_i32();
-    TCGv_i32 hi = tcg_temp_new_i32();
+    TCGv_i64 t = tcg_temp_new_i64();
 
-    tcg_gen_mulu2_i32(lo, hi, rn, rm);
-    tcg_gen_concat_i32_i64(rd, lo, hi);
+    tcg_gen_extu_i32_i64(rd, rn);
+    tcg_gen_extu_i32_i64(t, rm);
+    tcg_gen_mul_i64(rd, rd, t);
 }
 
 static bool trans_VMULL_S_3d(DisasContext *s, arg_3diff *a)
@@ -2612,6 +2613,54 @@ static bool trans_VUZP(DisasContext *s, arg_2misc *a)
     return do_zip_uzp(s, a, fn[a->q][a->size]);
 }
 
+/* rd = the low 16-bit elements of a and of b, interleaved: a0 b0 a1 b1. */
+static void gen_zip16_lo(TCGv_i64 rd, TCGv_i64 a, TCGv_i64 b)
+{
+    TCGv_i64 t = tcg_temp_new_i64();
+
+    tcg_gen_ext16u_i64(rd, a);
+    tcg_gen_deposit_i64(rd, rd, b, 16, 16);
+    tcg_gen_shri_i64(t, a, 16);
+    tcg_gen_deposit_i64(rd, rd, t, 32, 16);
+    tcg_gen_shri_i64(t, b, 16);
+    tcg_gen_deposit_i64(rd, rd, t, 48, 16);
+}
+
+/*
+ * VZIP.16 of two D registers, without a helper: the NEON Montgomery
+ * multiplication of OpenSSL does one for each word of the result.
+ */
+static bool trans_VZIP_16(DisasContext *s, arg_2misc *a)
+{
+    TCGv_i64 zd, zm, d0, m0;
+
+    if (!arm_dc_feature(s, ARM_FEATURE_NEON)) {
+        return false;
+    }
+    /* UNDEF accesses to D16-D31 if they don't exist. */
+    if (!neon_dregs_ok(s, a->vd | a->vm)) {
+        return false;
+    }
+    if (!neon_access_check(s)) {
+        return true;
+    }
+
+    zd = tcg_temp_new_i64();
+    zm = tcg_temp_new_i64();
+    d0 = tcg_temp_new_i64();
+    m0 = tcg_temp_new_i64();
+    read_neon_element64(zd, a->vd, 0, MO_64);
+    read_neon_element64(zm, a->vm, 0, MO_64);
+    gen_zip16_lo(d0, zd, zm);
+    tcg_gen_shri_i64(zd, zd, 32);
+    tcg_gen_shri_i64(zm, zm, 32);
+    gen_zip16_lo(m0, zd, zm);
+    /* As the helper: if the registers are the same, Vd's value is kept. */
+    write_neon_element64(m0, a->vm, 0, MO_64);
+    write_neon_element64(d0, a->vd, 0, MO_64);
+    return true;
+}
+
 static bool trans_VZIP(DisasContext *s, arg_2misc *a)
 {
     static ZipFn * const fn[2][4] = {
@@ -2627,6 +2676,9 @@ static bool trans_VZIP(DisasContext *s, arg_2misc *a)
             NULL,
         }
     };
+    if (!a->q && a->size == 1) {
+        return trans_VZIP_16(s, a);
+    }
     return do_zip_uzp(s, a, fn[a->q][a->size]);
 }
 

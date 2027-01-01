@@ -12,7 +12,12 @@
 #include "qemu/rcu.h"
 #include "exec/cpu-common.h"
 
-#define TB_JMP_CACHE_BITS 12
+/*
+ * 65536 entries are 1 MB for each CPU, or each thread in user mode.  It is
+ * allocated zeroed, but tcg_flush_jmp_cache() writes every entry, so a
+ * thread holds all of it from the first flush of the translation cache.
+ */
+#define TB_JMP_CACHE_BITS 16
 #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
 
 /*

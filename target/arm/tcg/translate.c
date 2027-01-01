@@ -3918,13 +3918,36 @@ static bool op_store_rr(DisasContext *s, arg_ldst_rr *a,
     return true;
 }
 
+/*
+ * The atomicity of LDRD and STRD, which do_ldrd_load() describes.
+ *
+ * MO_ATOM_SUBALIGN makes TCG's backends require an alignment of 8 for the
+ * inline access, so an address that is 4 mod 8 calls the slow path helper.
+ * Code from GCC, which merges two adjacent word accesses into an LDRD or
+ * STRD, does that for about half of them, and an access that may call a
+ * helper also keeps the guest registers out of host registers.
+ *
+ * In user mode the inline access is one 64-bit host instruction whatever
+ * the address is.  It is atomic if the address is 8-aligned, and otherwise
+ * each aligned half is, which is what MO_ATOM_IFALIGN_PAIR lets the backends
+ * rely on already.  So ask for that: the generated access then gives what
+ * LDRD and STRD need, with only the alignment fault left out of line.
+ */
+#ifdef CONFIG_USER_ONLY
+#define MO_ATOM_LDRD  MO_ATOM_IFALIGN_PAIR
+#else
+#define MO_ATOM_LDRD  MO_ATOM_SUBALIGN
+#endif
+
 static void do_ldrd_load(DisasContext *s, TCGv_i32 addr, int rt, int rt2)
 {
     /*
      * LDRD is required to be an atomic 64-bit access if the
      * address is 8-aligned, two atomic 32-bit accesses if
      * it's only 4-aligned, and to give an alignment fault
-     * if it's not 4-aligned. This is MO_ALIGN_4 | MO_ATOM_SUBALIGN.
+     * if it's not 4-aligned. This is MO_ALIGN_4 | MO_ATOM_SUBALIGN,
+     * which system mode uses. User mode gets the same from
+     * MO_ALIGN_4 | MO_ATOM_IFALIGN_PAIR: see MO_ATOM_LDRD.
      * Rt is always the word from the lower address, and Rt2 the
      * data from the higher address, regardless of endianness.
      * So (like gen_load_exclusive) we avoid gen_aa32_ld_i64()
@@ -3932,17 +3955,16 @@ static void do_ldrd_load(DisasContext *s, TCGv_i32 addr, int rt, int rt2)
      * using MO_BE if appropriate and then split the two halves.
      *
      * For M-profile, and for A-profile before LPAE, the 64-bit
-     * atomicity is not required. We could model that using
-     * the looser MO_ATOM_IFALIGN_PAIR, but providing a higher
-     * level of atomicity than required is harmless (we would not
-     * currently generate better code for IFALIGN_PAIR here).
+     * atomicity is not required, but providing a higher level of
+     * atomicity than required is harmless, so we do not look at
+     * the profile.
      *
      * This also gives us the correct behaviour of not updating
      * rt if the load of rt2 faults; this is required for cases
      * like "ldrd r2, r3, [r2]" where rt is also the base register.
      */
     int mem_idx = get_mem_index(s);
-    MemOp opc = MO_64 | MO_ALIGN_4 | MO_ATOM_SUBALIGN | s->be_data;
+    MemOp opc = MO_64 | MO_ALIGN_4 | MO_ATOM_LDRD | s->be_data;
     TCGv_va taddr = gen_aa32_addr(s, addr, opc);
     TCGv_i64 t64 = tcg_temp_new_i64();
     TCGv_i32 tmp = tcg_temp_new_i32();
@@ -3992,12 +4014,14 @@ static void do_strd_store(DisasContext *s, TCGv_i32 addr, int rt, int rt2)
      * using MO_BE if appropriate, using a value constructed
      * by putting the two halves together in the right order.
      *
+     * This is MO_ALIGN_4 | MO_ATOM_LDRD, as for LDRD.
+     *
      * As with LDRD, the 64-bit atomicity is not required for
      * M-profile, or for A-profile before LPAE, and we provide
      * the higher guarantee always for simplicity.
      */
     int mem_idx = get_mem_index(s);
-    MemOp opc = MO_64 | MO_ALIGN_4 | MO_ATOM_SUBALIGN | s->be_data;
+    MemOp opc = MO_64 | MO_ALIGN_4 | MO_ATOM_LDRD | s->be_data;
     TCGv_va taddr = gen_aa32_addr(s, addr, opc);
     TCGv_i32 t1 = load_reg(s, rt);
     TCGv_i32 t2 = load_reg(s, rt2);
